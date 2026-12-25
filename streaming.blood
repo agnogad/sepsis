@@ -1,0 +1,156 @@
+namespace sepsis
+
+/// Real streaming HTTP/1.1 `Transfer-Encoding: chunked` socket writer.
+/// Takes ownership of the linear `std.os.Fd`, writes headers immediately, and flushes
+/// each chunk directly to the TCP socket without buffering the full body in memory.
+pub struct ChunkedWriter {
+    pub conn: std.os.Fd,
+    pub finished: bool,
+    pub bytes_sent: u64,
+}
+
+/// Begin a chunked HTTP/1.1 response by sending status + headers to `conn` immediately.
+pub fn ChunkedWriter.begin(
+    move conn: std.os.Fd,
+    status: u16,
+    content_type: str,
+    keep_alive: bool,
+) -> ChunkedWriter needs { std.sys.Net } fails { std.sys.IoError } {
+    let head = std.bytes.Bytes.new()
+    head.push_str("HTTP/1.1 ")
+    head.push_u64(status.to_u64())
+    head.push_str(" ")
+    head.push_str(status_text(status))
+    head.push_str("\r\ncontent-type: ")
+    head.push_str(strip_crlf(content_type))
+    head.push_str("\r\ntransfer-encoding: chunked\r\n")
+    if keep_alive {
+        head.push_str("connection: keep-alive\r\n\r\n")
+    } else {
+        head.push_str("connection: close\r\n\r\n")
+    }
+    errdefer {
+        let close_err = close_socket(move conn)
+        if close_err is .Some(_) {
+            // error already propagating from send
+        }
+    }
+    std.sys.Net.send(conn, head.view_of())?
+    ChunkedWriter {
+        conn,
+        finished: false,
+        bytes_sent: 0u64,
+    }
+}
+
+/// Immediately flush a single chunk frame (`<hex-len>\r\n<bytes>\r\n`) to the socket.
+pub fn ChunkedWriter.write_chunk(
+    mut w: ChunkedWriter,
+    data: [u8],
+) needs { std.sys.Net } fails { std.sys.IoError } {
+    if w.finished || data.len() == 0u64 {
+        return
+    }
+    let frame = std.bytes.Bytes.new()
+    push_hex_u64(mut frame, data.len())
+    frame.push_str("\r\n")
+    frame.push_bytes(data)
+    frame.push_str("\r\n")
+    std.sys.Net.send(w.conn, frame.view_of())?
+    w.bytes_sent = w.bytes_sent + data.len()
+}
+
+/// Immediately flush a UTF-8 text chunk to the socket.
+pub fn ChunkedWriter.write_str(
+    mut w: ChunkedWriter,
+    text: str,
+) needs { std.sys.Net } fails { std.sys.IoError } {
+    w.write_chunk(std.bytes.of_str(text).view_of())?
+}
+
+/// Send the terminating zero-length chunk (`0\r\n\r\n`).
+pub fn ChunkedWriter.finish(
+    mut w: ChunkedWriter,
+) needs { std.sys.Net } fails { std.sys.IoError } {
+    if w.finished {
+        return
+    }
+    let end = std.bytes.of_str("0\r\n\r\n")
+    std.sys.Net.send(w.conn, end.view_of())?
+    w.finished = true
+}
+
+/// Finish (if not already) and close the underlying socket descriptor.
+pub fn ChunkedWriter.close(move w: ChunkedWriter) -> Option<std.sys.IoError> needs { std.sys.Net } {
+    let ChunkedWriter { conn, finished, bytes_sent: _ } = move w
+    if !finished {
+        let end = std.bytes.of_str("0\r\n\r\n")
+        let send_err: Option<std.sys.IoError> = try {
+            std.sys.Net.send(conn, end.view_of())?
+            Option.None
+        } catch {
+            err => Option.Some(err),
+        }
+        let close_err = close_socket(move conn)
+        return if send_err is .Some(_) { send_err } else { close_err }
+    }
+    close_socket(move conn)
+}
+
+/// Real streaming Server-Sent Events (SSE) writer backed by `ChunkedWriter`.
+/// Each `send_event` call flushes immediately to the TCP socket.
+pub struct SseWriter {
+    pub inner: ChunkedWriter,
+}
+
+/// Begin an SSE response (`200 OK`, `text/event-stream`, `cache-control: no-cache`, chunked).
+pub fn SseWriter.begin(
+    move conn: std.os.Fd,
+    keep_alive: bool,
+) -> SseWriter needs { std.sys.Net } fails { std.sys.IoError } {
+    let head = std.bytes.Bytes.new()
+    head.push_str("HTTP/1.1 200 OK\r\ncontent-type: text/event-stream; charset=utf-8\r\ncache-control: no-cache\r\ntransfer-encoding: chunked\r\n")
+    if keep_alive {
+        head.push_str("connection: keep-alive\r\n\r\n")
+    } else {
+        head.push_str("connection: close\r\n\r\n")
+    }
+    errdefer {
+        let close_err = close_socket(move conn)
+        if close_err is .Some(_) {
+            // error already propagating from send
+        }
+    }
+    std.sys.Net.send(conn, head.view_of())?
+    SseWriter {
+        inner: ChunkedWriter {
+            conn,
+            finished: false,
+            bytes_sent: 0u64,
+        },
+    }
+}
+
+/// Format and immediately flush one SSE event frame to the live socket.
+pub fn SseWriter.send_event(
+    mut s: SseWriter,
+    event: str,
+    data: str,
+    id: str,
+) needs { std.sys.Net } fails { std.sys.IoError } {
+    let frame = format_sse_event(event, data, id)
+    s.inner.write_str(frame)?
+}
+
+/// Finish the SSE chunked stream cleanly.
+pub fn SseWriter.finish(
+    mut s: SseWriter,
+) needs { std.sys.Net } fails { std.sys.IoError } {
+    s.inner.finish()?
+}
+
+/// Finish and close the underlying SSE socket descriptor.
+pub fn SseWriter.close(move s: SseWriter) -> Option<std.sys.IoError> needs { std.sys.Net } {
+    let SseWriter { inner } = move s
+    ChunkedWriter.close(move inner)
+}

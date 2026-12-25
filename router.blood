@@ -1,0 +1,343 @@
+namespace sepsis
+
+/// Error returned when registering an invalid or conflicting route.
+@derive(Eq, Show)
+pub enum RouteError {
+    DuplicateRoute { method: str, pattern: str },
+    ConflictingParam { pattern: str, existing: str },
+    InvalidWildcard { pattern: str },
+}
+
+/// A single registered route pattern in the router.
+pub struct Route {
+    pub method: Method,
+    pub pattern: str,
+    pub segments: Vec<str>,
+    pub handler: str,
+    pub middlewares: Vec<str>,
+}
+
+/// Outcome of matching a request method + path against registered routes.
+pub enum RouteMatch {
+    Found {
+        handler: str,
+        params: Map<str, str>,
+        middlewares: Vec<str>,
+    },
+    MethodNotAllowed {
+        allowed: Vec<str>,
+    },
+    NotFound,
+}
+
+/// Split a URL path into non-empty segments (e.g. `"/users/42/"` -> `["users", "42"]`).
+pub fn split_path(path: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let raw = path.split("/")
+    for seg in raw {
+        if !seg.is_empty() {
+            out.push(seg.clone())
+        }
+    }
+    out
+}
+
+/// Join a route group prefix and a relative path cleanly.
+pub fn join_route_path(prefix: str, path: str) -> str {
+    let p_segs = split_path(prefix)
+    let r_segs = split_path(path)
+    if p_segs.len() == 0u64 && r_segs.len() == 0u64 {
+        return "/"
+    }
+    let out = std.bytes.Bytes.new()
+    for s in p_segs {
+        out.push_str("/")
+        out.push_str(s)
+    }
+    for s in r_segs {
+        out.push_str("/")
+        out.push_str(s)
+    }
+    try {
+        out.to_str()?
+    } catch {
+        std.Malformed { .. } => "/",
+    }
+}
+
+/// Validate that a wildcard segment only appears at the end of a route pattern.
+fn validate_segments(pattern: str, segments: Vec<str>) fails { RouteError } {
+    let n = segments.len()
+    for i in 0u64..n {
+        let seg = segments[i]
+        if seg.starts_with("*") && i + 1u64 < n {
+            fail RouteError.InvalidWildcard { pattern: pattern.clone() }
+        }
+        if seg.starts_with(":") && seg.len() == 1u64 {
+            fail RouteError.ConflictingParam {
+                pattern: pattern.clone(),
+                existing: seg.clone(),
+            }
+        }
+        if seg.starts_with("*") && seg.len() == 1u64 {
+            fail RouteError.InvalidWildcard { pattern: pattern.clone() }
+        }
+    }
+}
+
+/// Check if two route patterns collide structurally at the same position.
+fn has_param_conflict(a: Vec<str>, b: Vec<str>) -> bool {
+    let min_len = if a.len() < b.len() { a.len() } else { b.len() }
+    for i in 0u64..min_len {
+        let sa = a[i]
+        let sb = b[i]
+        if sa.starts_with(":") && sb.starts_with(":") && sa != sb {
+            return true
+        }
+        if sa != sb {
+            return false
+        }
+    }
+    false
+}
+
+/// Join segments from `start` to `end` with `/` into a single owned string.
+fn join_segments_from(segs: Vec<str>, start: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    for j in start..segs.len() {
+        if j > start {
+            out.push_str("/")
+        }
+        out.push_str(segs[j])
+    }
+    try {
+        out.to_str()?
+    } catch {
+        std.Malformed { .. } => std.text.join(segs, "/"),
+    }
+}
+
+/// Score a pattern match for deterministic Gin priority (static > param > wildcard).
+/// Returns `.Some((score, params))` on match, `.None` otherwise.
+fn match_segments(pattern_segs: Vec<str>, path_segs: Vec<str>) -> Option<(u64, Map<str, str>)> {
+    let params = Map.new<str, str>()
+    let p_len = pattern_segs.len()
+    let s_len = path_segs.len()
+
+    loop (pi_cur: u64 = 0u64, si_cur: u64 = 0u64, sc: u64 = 0u64) {
+        if pi_cur >= p_len {
+            if si_cur == s_len {
+                break Option.Some((sc, params))
+            }
+            break Option.None
+        }
+        let pat = pattern_segs[pi_cur]
+        if pat.starts_with("*") {
+            let key = pat[1u64..pat.len()].clone()
+            let val = join_segments_from(path_segs, si_cur)
+            params.insert(move key, move val)
+            break Option.Some((sc + 1u64, params))
+        }
+        if si_cur >= s_len {
+            break Option.None
+        }
+        let seg = path_segs[si_cur]
+        if pat.starts_with(":") {
+            let key = pat[1u64..pat.len()].clone()
+            let val = url_decode(seg, false)
+            params.insert(move key, move val)
+            continue(pi_cur + 1u64, si_cur + 1u64, sc + 10u64)
+        }
+        if pat == seg {
+            continue(pi_cur + 1u64, si_cur + 1u64, sc + 100u64)
+        }
+        break Option.None
+    }
+}
+
+/// Segment router supporting O(1) exact static route lookup plus
+/// dynamic `:param`, `*wildcard`, conflict checks, trailing-slash normalization,
+/// and fixed-path redirects.
+pub struct Router {
+    pub routes: Vec<Route>,
+    pub static_routes: Map<str, u64>,
+}
+
+pub fn Router.new() -> Router {
+    Router {
+        routes: [],
+        static_routes: Map.new<str, u64>(),
+    }
+}
+
+fn static_route_key(method: Method, pattern: str) -> str {
+    "${method.as_str()} $pattern"
+}
+
+fn is_static_pattern(segments: Vec<str>) -> bool {
+    for i in 0u64..segments.len() {
+        let s = segments[i]
+        if s.starts_with(":") || s.starts_with("*") {
+            return false
+        }
+    }
+    true
+}
+
+/// Register a route with explicit validation against duplicate or conflicting patterns.
+pub fn Router.try_add(
+    mut r: Router,
+    method: Method,
+    pattern: str,
+    handler: str,
+    middlewares: Vec<str>,
+) fails { RouteError } {
+    let normalized = join_route_path("", pattern)
+    let segments = split_path(normalized)
+    validate_segments(normalized, segments)?
+
+    for i in 0u64..r.routes.len() {
+        let existing = r.routes[i]
+        let same_method = existing.method == method || existing.method == .Any || method == .Any
+        if same_method && existing.pattern == normalized {
+            fail RouteError.DuplicateRoute {
+                method: method.as_str(),
+                pattern: normalized.clone(),
+            }
+        }
+        if same_method && has_param_conflict(existing.segments, segments) {
+            fail RouteError.ConflictingParam {
+                pattern: normalized.clone(),
+                existing: existing.pattern.clone(),
+            }
+        }
+    }
+
+    let idx = r.routes.len()
+    let is_static = is_static_pattern(segments)
+    r.routes.push(Route {
+        method,
+        pattern: normalized.clone(),
+        segments,
+        handler: handler.clone(),
+        middlewares: middlewares.clone(),
+    })
+    if is_static {
+        r.static_routes.insert(static_route_key(method, normalized), idx)
+    }
+}
+
+/// Convenience registration helper (appends route directly).
+pub fn Router.add(
+    mut r: Router,
+    method: Method,
+    pattern: str,
+    handler: str,
+    middlewares: Vec<str>,
+) {
+    let normalized = join_route_path("", pattern)
+    let segments = split_path(normalized)
+    let idx = r.routes.len()
+    let is_static = is_static_pattern(segments)
+    r.routes.push(Route {
+        method,
+        pattern: normalized.clone(),
+        segments,
+        handler: handler.clone(),
+        middlewares: middlewares.clone(),
+    })
+    if is_static {
+        r.static_routes.insert(static_route_key(method, normalized), idx)
+    }
+}
+
+/// Options controlling automatic path redirects on 404 misses.
+@derive(Copy, Eq, Show)
+pub struct RedirectOptions {
+    pub trailing_slash: bool,
+    pub fixed_path: bool,
+}
+
+/// Check if a route matches when trailing slash is stripped/added or path is cleaned.
+pub fn Router.find_redirect(r: Router, method: Method, path: str, opts: RedirectOptions) -> Option<str> {
+    if opts.fixed_path {
+        let cleaned = clean_path(path)
+        if cleaned != path {
+            if r.find(method, cleaned) is .Found { .. } {
+                return Option.Some(cleaned)
+            }
+        }
+    }
+    if opts.trailing_slash && path != "/" {
+        let alt = if path.ends_with("/") {
+            path[0u64..(path.len() - 1u64)].clone()
+        } else {
+            "${path}/"
+        }
+        let target = if alt.is_empty() { "/" } else { alt }
+        if r.find(method, target) is .Found { .. } {
+            return Option.Some(target)
+        }
+    }
+    Option.None
+}
+
+/// Match an incoming method and path against registered routes.
+/// Returns `Found` for the highest-priority match (static > `:param` > `*wildcard`),
+/// `MethodNotAllowed` with allowed methods when the path matches a different verb,
+/// or `NotFound` when no route matches the path.
+pub fn Router.find(r: Router, method: Method, path: str) -> RouteMatch {
+    // O(1) exact static route fast-path (avoids split_path & dynamic segment scan)
+    let fast_key = static_route_key(method, path)
+    if r.static_routes.lookup(fast_key) is .Some(idx) {
+        let route = r.routes[idx]
+        return .Found {
+            handler: route.handler.clone(),
+            params: Map.new<str, str>(),
+            middlewares: route.middlewares.clone(),
+        }
+    }
+    let path_segs = split_path(path)
+    let best_score = 0u64
+    let found = false
+    let best_handler = ""
+    let best_params = Map.new<str, str>()
+    let best_mw: Vec<str> = []
+    let allowed: Vec<str> = []
+
+    for i in 0u64..r.routes.len() {
+        let route = r.routes[i]
+        let matched = match_segments(route.segments, path_segs)
+        if matched is .Some(pair) {
+            let score = pair.0
+            let params = pair.1
+            let method_ok = route.method == method || route.method == .Any
+            if method_ok {
+                if !found || score > best_score {
+                    found = true
+                    best_score = score
+                    best_handler = route.handler.clone()
+                    best_params = params
+                    best_mw = route.middlewares.clone()
+                }
+            } else {
+                let mstr = route.method.as_str()
+                if !allowed.contains(mstr) {
+                    allowed.push(mstr)
+                }
+            }
+        }
+    }
+
+    if found {
+        return .Found {
+            handler: best_handler,
+            params: best_params,
+            middlewares: best_mw,
+        }
+    }
+    if allowed.len() > 0u64 {
+        return .MethodNotAllowed { allowed }
+    }
+    .NotFound
+}

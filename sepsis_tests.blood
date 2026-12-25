@@ -1,0 +1,156 @@
+namespace sepsis
+
+@derive(std.Json, Eq, Show)
+pub struct UserPayload {
+    pub id: u64,
+    pub name: str,
+}
+
+test "parse_request parses method, path, query, headers and body" {
+    let raw = "POST /users/search?q=ada+lovelace&lang=tr%20en HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 14\r\n\r\n{\"name\":\"ada\"}"
+    let req = parse_request(raw)?
+    assert req.method == .Post
+    assert req.path == "/users/search"
+    assert req.query.lookup("q") == Option.Some("ada lovelace")
+    assert req.query.lookup("lang") == Option.Some("tr en")
+    assert req.get_header("host") == Option.Some("localhost")
+    assert req.get_header("content-type") == Option.Some("application/json")
+    assert req.body == "{\"name\":\"ada\"}"
+}
+
+test "router enforces static > param > wildcard priority" {
+    let app = new()
+    app.get("/users/me", "user_me")
+    app.get("/users/:id", "user_by_id")
+    app.get("/files/*filepath", "serve_file")
+
+    let r1 = app.handle_raw("GET /users/me HTTP/1.1\r\n\r\n") { mut c, h =>
+        c.string(200u16, h)
+    }
+    assert r1.status == 200u16
+    assert r1.body.to_str()? == "user_me"
+
+    let r2 = app.handle_raw("GET /users/42 HTTP/1.1\r\n\r\n") { mut c, h =>
+        let id = c.param("id")
+        c.string(200u16, "$h:$id")
+    }
+    assert r2.status == 200u16
+    assert r2.body.to_str()? == "user_by_id:42"
+
+    let r3 = app.handle_raw("GET /files/css/app.css HTTP/1.1\r\n\r\n") { mut c, _ =>
+        c.string(200u16, c.param("filepath"))
+    }
+    assert r3.status == 200u16
+    assert r3.body.to_str()? == "css/app.css"
+}
+
+test "router returns 404 and 405 with Allow header" {
+    let app = new()
+    app.get("/ping", "ping")
+    app.post("/ping", "ping_post")
+
+    let r404 = app.handle_raw("GET /missing HTTP/1.1\r\n\r\n") { mut c, _ =>
+        c.string(200u16, "nope")
+    }
+    assert r404.status == 404u16
+
+    let r405 = app.handle_raw("DELETE /ping HTTP/1.1\r\n\r\n") { mut c, _ =>
+        c.string(200u16, "nope")
+    }
+    assert r405.status == 405u16
+    assert r405.get_header("allow") == Option.Some("GET, POST")
+}
+
+test "groups, middleware, cors preflight and request_id work" {
+    let app = default()
+    app.use_mw("security")
+    let api = group("/api/v1")
+    api.use_mw("cors")
+    api.get("/health", "health")
+    api.options("/health", "health")
+    app.mount(api)
+
+    let r1 = app.handle_raw("GET /api/v1/health HTTP/1.1\r\n\r\n") { mut c, _ =>
+        c.json(200u16, "{\"ok\":true}")
+    }
+    assert r1.status == 200u16
+    assert r1.get_header("x-request-id") == Option.Some("sep-1")
+    assert r1.get_header("x-content-type-options") == Option.Some("nosniff")
+    assert r1.get_header("access-control-allow-origin") == Option.Some("*")
+    assert app.access_logs.len() == 1u64
+
+    let preflight = app.handle_raw("OPTIONS /api/v1/health HTTP/1.1\r\n\r\n") { mut c, _ =>
+        c.json(500u16, "{\"should\":\"abort\"}")
+    }
+    assert preflight.status == 204u16
+    assert preflight.get_header("access-control-allow-methods") is .Some(_)
+}
+
+test "context bind_json and json_val round-trip" {
+    let app = new()
+    app.post("/users", "create_user")
+    let raw = "POST /users HTTP/1.1\r\nContent-Type: application/json\r\nContent-Length: 23\r\n\r\n{\"id\":7,\"name\":\"grace\"}"
+
+    let res = app.handle_raw(raw) { mut c, _ =>
+        let decoded: Option<UserPayload> = try {
+            Option.Some(c.bind_json<UserPayload>()?)
+        } catch {
+            std.json.Bad { .. } => Option.None,
+        }
+        if decoded is .Some(u) {
+            c.json_val<UserPayload>(201u16, UserPayload { id: u.id, name: u.name.clone() })
+        } else {
+            c.abort_with_status_json(400u16, "{\"error\":\"invalid json\"}")
+        }
+    }
+    assert res.status == 201u16
+    assert res.body.to_str()? == "{\"id\":7,\"name\":\"grace\"}"
+}
+
+test "malformed request returns 400" {
+    let app = new()
+    app.get("/ping", "ping")
+    let res = app.handle_raw("NOT_HTTP_AT_ALL") { mut c, _ =>
+        c.string(200u16, "ok")
+    }
+    assert res.status == 400u16
+}
+
+test "live tcp loopback serves HTTP/1.1 request end-to-end" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let listener = listen_tcp(loopback_v4(0u16))?
+        defer {
+            let close_err = close_socket(move listener)
+            if close_err is .Some(_) {
+                // listener close error handled explicitly
+            }
+        }
+        let port = std.sys.Net.local_port(listener)?
+        let addr = loopback_v4(port)
+
+        let raw_resp = ""
+        scope {
+            let server_task = fork {
+                let app = new()
+                app.get("/users/:id", "get_user")
+                app.serve_once(listener) { mut c, _ =>
+                    let id = c.param("id")
+                    let role = c.default_query("role", "guest")
+                    c.json(200u16, "{\"id\":\"$id\",\"role\":\"$role\"}")
+                }?
+            }
+            let client_res: Result<str, std.sys.IoError> = try {
+                Result.Ok(send_raw(addr, "GET /users/42?role=admin HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")?)
+            } catch {
+                e => Result.Err(e),
+            }
+            let _ = std.tasks.Task.join(move server_task)
+            match client_res {
+                .Ok(s) => raw_resp = s,
+                .Err(e) => fail e,
+            }
+        }
+        assert raw_resp.contains("HTTP/1.1 200 OK")
+        assert raw_resp.contains("{\"id\":\"42\",\"role\":\"admin\"}")
+    }
+}

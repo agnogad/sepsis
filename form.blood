@@ -1,0 +1,385 @@
+namespace sepsis
+
+/// SameSite attribute for HTTP cookies.
+@derive(Copy, Eq, Show)
+pub enum SameSite {
+    Default,
+    Lax,
+    Strict,
+    None,
+}
+
+/// Options for formatting a `Set-Cookie` header.
+pub struct CookieOptions {
+    pub path: str,
+    pub domain: str,
+    pub max_age: Option<i64>,
+    pub http_only: bool,
+    pub secure: bool,
+    pub same_site: SameSite,
+}
+
+pub fn CookieOptions.default() -> CookieOptions {
+    CookieOptions {
+        path: "/",
+        domain: "",
+        max_age: Option.None,
+        http_only: true,
+        secure: false,
+        same_site: .Lax,
+    }
+}
+
+/// Format a `Set-Cookie` header value with attributes.
+pub fn format_set_cookie(name: str, value: str, opts: CookieOptions) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str(strip_crlf(name))
+    out.push_str("=")
+    out.push_str(strip_crlf(value))
+    if !opts.path.is_empty() {
+        out.push_str("; Path=")
+        out.push_str(strip_crlf(opts.path))
+    }
+    if !opts.domain.is_empty() {
+        out.push_str("; Domain=")
+        out.push_str(strip_crlf(opts.domain))
+    }
+    if opts.max_age is .Some(age) {
+        out.push_str("; Max-Age=")
+        out.push_i64(age)
+    }
+    if opts.http_only {
+        out.push_str("; HttpOnly")
+    }
+    if opts.secure {
+        out.push_str("; Secure")
+    }
+    match opts.same_site {
+        .Lax => out.push_str("; SameSite=Lax"),
+        .Strict => out.push_str("; SameSite=Strict"),
+        .None => out.push_str("; SameSite=None"),
+        .Default => {}
+    }
+    try {
+        out.to_str()?
+    } catch {
+        std.Malformed { .. } => "${name}=${value}",
+    }
+}
+
+/// Parse a `Cookie` request header (`a=1; b=2`) into a map.
+pub fn parse_cookies(header_val: str) -> Map<str, str> {
+    let out = Map.new<str, str>()
+    if header_val.is_empty() {
+        return out
+    }
+    let parts = header_val.split(";")
+    for part in parts {
+        let trimmed = part.trim()
+        if trimmed.is_empty() {
+            continue
+        }
+        let eq: Option<u64> = try {
+            Option.Some(trimmed.find("=")?)
+        } catch {
+            NotFound { .. } => Option.None,
+        }
+        if eq is .Some(idx) {
+            let k = trimmed[0u64..idx].trim()
+            let v = trimmed[(idx + 1u64)..trimmed.len()].trim()
+            out.insert(move k, move v)
+        }
+    }
+    out
+}
+
+/// Parse an `application/x-www-form-urlencoded` body into a multi-value map.
+pub fn parse_form(body: str) -> Map<str, Vec<str>> {
+    parse_query_all(body)
+}
+
+/// A single part extracted from a `multipart/form-data` request body.
+pub struct MultipartPart {
+    pub name: str,
+    pub filename: str,
+    pub content_type: str,
+    pub body: str,
+}
+
+/// Extract the `boundary=...` parameter from a `Content-Type: multipart/form-data; boundary=...` header.
+pub fn extract_boundary(content_type: str) -> Option<str> {
+    let parts = content_type.split(";")
+    for part in parts {
+        let t = part.trim()
+        let lt = to_lower_ascii(t)
+        if lt.starts_with("boundary=") {
+            let raw = t[9u64..t.len()].trim()
+            if raw.len() >= 2u64 && raw.starts_with("\"") && raw.ends_with("\"") {
+                return Option.Some(raw[1u64..(raw.len() - 1u64)].clone())
+            }
+            return Option.Some(raw)
+        }
+    }
+    Option.None
+}
+
+fn extract_disp_param(disp: str, param: str) -> str {
+    let needle = "${param}=\""
+    let pos: Option<u64> = try {
+        Option.Some(disp.find(needle)?)
+    } catch {
+        NotFound { .. } => Option.None,
+    }
+    if pos is .Some(start) {
+        let after = disp[(start + needle.len())..disp.len()].clone()
+        let end_q: Option<u64> = try {
+            Option.Some(after.find("\"")?)
+        } catch {
+            NotFound { .. } => Option.None,
+        }
+        if end_q is .Some(end_idx) {
+            return after[0u64..end_idx].clone()
+        }
+    }
+    ""
+}
+
+/// Parse a `multipart/form-data` body including text fields and file uploads.
+pub fn parse_multipart(content_type: str, body: str) -> Vec<MultipartPart> fails { ParseError } {
+    let boundary_opt = extract_boundary(content_type)
+    let boundary = match boundary_opt {
+        .Some(b) if !b.is_empty() => b,
+        _ => fail ParseError.InvalidHeader { line: content_type.clone() },
+    }
+    let delim = "--${boundary}"
+    let raw_parts = body.split(delim)
+    let out: Vec<MultipartPart> = []
+
+    for i in 1u64..raw_parts.len() {
+        let chunk = raw_parts[i]
+        if chunk.starts_with("--") {
+            break
+        }
+        let cleaned = if chunk.starts_with("\r\n") {
+            chunk[2u64..chunk.len()].clone()
+        } else {
+            chunk.clone()
+        }
+        let sep: Option<u64> = try {
+            Option.Some(cleaned.find("\r\n\r\n")?)
+        } catch {
+            NotFound { .. } => Option.None,
+        }
+        if sep is .Some(hend) {
+            let head = cleaned[0u64..hend].clone()
+            let content = cleaned[(hend + 4u64)..cleaned.len()].clone()
+            let trimmed_body = if content.ends_with("\r\n") {
+                content[0u64..(content.len() - 2u64)].clone()
+            } else {
+                content
+            }
+            let name = ""
+            let filename = ""
+            let part_ct = "text/plain"
+            let hlines = head.split("\r\n")
+            for hl in hlines {
+                let lhl = to_lower_ascii(hl)
+                if lhl.starts_with("content-disposition:") {
+                    name = extract_disp_param(hl, "name")
+                    filename = extract_disp_param(hl, "filename")
+                } else if lhl.starts_with("content-type:") {
+                    part_ct = hl[13u64..hl.len()].trim()
+                }
+            }
+            if !name.is_empty() {
+                out.push(MultipartPart {
+                    name,
+                    filename,
+                    content_type: part_ct,
+                    body: trimmed_body,
+                })
+            }
+        }
+    }
+    out
+}
+
+/// Validation failure returned by field validator helpers.
+@derive(Eq, Show)
+pub struct ValidationError {
+    pub field: str,
+    pub message: str,
+}
+
+/// Validate that `value` is non-empty after trimming.
+pub fn validate_required(field: str, value: str) fails { ValidationError } {
+    if value.trim().is_empty() {
+        fail ValidationError { field: field.clone(), message: "is required" }
+    }
+}
+
+/// Validate minimum string length.
+pub fn validate_min_len(field: str, value: str, min: u64) fails { ValidationError } {
+    if value.len() < min {
+        fail ValidationError { field: field.clone(), message: "must be at least ${min} characters" }
+    }
+}
+
+/// Validate maximum string length.
+pub fn validate_max_len(field: str, value: str, max: u64) fails { ValidationError } {
+    if value.len() > max {
+        fail ValidationError { field: field.clone(), message: "must be at most ${max} characters" }
+    }
+}
+
+/// Validate an integer falls within `[min, max]`.
+pub fn validate_range_i64(field: str, value: i64, min: i64, max: i64) fails { ValidationError } {
+    if value < min || value > max {
+        fail ValidationError { field: field.clone(), message: "must be between ${min} and ${max}" }
+    }
+}
+
+/// Validate that `value` is one of `allowed`.
+pub fn validate_enum(field: str, value: str, allowed: Vec<str>) fails { ValidationError } {
+    if !allowed.contains(value) {
+        let joined = std.text.join(allowed, ", ")
+        fail ValidationError { field: field.clone(), message: "must be one of: ${joined}" }
+    }
+}
+
+/// Lightweight RFC-style email format check (`local@domain.tld`).
+pub fn validate_email(field: str, value: str) fails { ValidationError } {
+    let at_pos: Option<u64> = try {
+        Option.Some(value.find("@")?)
+    } catch {
+        NotFound { .. } => Option.None,
+    }
+    if at_pos is .Some(at) {
+        if at == 0u64 || at + 3u64 >= value.len() {
+            fail ValidationError { field: field.clone(), message: "must be a valid email" }
+        }
+        let domain = value[(at + 1u64)..value.len()].clone()
+        let dot_pos: Option<u64> = try {
+            Option.Some(domain.find(".")?)
+        } catch {
+            NotFound { .. } => Option.None,
+        }
+        if dot_pos is .Some(dot) {
+            if dot > 0u64 && dot + 1u64 < domain.len() && !value.contains(" ") {
+                return
+            }
+        }
+    }
+    fail ValidationError { field: field.clone(), message: "must be a valid email" }
+}
+
+/// Parse an `Accept` header and choose the best matching media type from `offered`.
+pub fn negotiate_accept(accept_header: str, offered: Vec<str>) -> Option<str> {
+    if offered.len() == 0u64 {
+        return Option.None
+    }
+    if accept_header.is_empty() || accept_header.trim() == "*/*" {
+        return Option.Some(offered[0u64].clone())
+    }
+    let items = accept_header.split(",")
+    let best_score = 0u64
+    let best_match: Option<str> = Option.None
+
+    for raw_item in items {
+        let item = to_lower_ascii(raw_item.trim())
+        if item.is_empty() {
+            continue
+        }
+        let semi: Option<u64> = try {
+            Option.Some(item.find(";")?)
+        } catch {
+            NotFound { .. } => Option.None,
+        }
+        let media = if semi is .Some(si) {
+            item[0u64..si].trim()
+        } else {
+            item.clone()
+        }
+        let q = 1000u64
+        if semi is .Some(si) {
+            let rest = item[(si + 1u64)..item.len()].clone()
+            let qp: Option<u64> = try {
+                Option.Some(rest.find("q=")?)
+            } catch {
+                NotFound { .. } => Option.None,
+            }
+            if qp is .Some(qi) {
+                let qstr = rest[(qi + 2u64)..rest.len()].trim()
+                if qstr == "0" || qstr == "0.0" {
+                    q = 0u64
+                } else if qstr.starts_with("0.") {
+                    let frac = qstr[2u64..qstr.len()].clone()
+                    let parsed = try {
+                        std.num.parse_u64(frac)?
+                    } catch {
+                        std.Malformed { .. } => 500u64,
+                        std.Overflow { .. } => 500u64,
+                    }
+                    q = if frac.len() == 1u64 {
+                        parsed * 100u64
+                    } else if frac.len() == 2u64 {
+                        parsed * 10u64
+                    } else {
+                        parsed
+                    }
+                }
+            }
+        }
+        if q == 0u64 {
+            continue
+        }
+        for i in 0u64..offered.len() {
+            let cand = to_lower_ascii(offered[i])
+            let specificity = if media == cand {
+                3u64
+            } else if media == "*/*" {
+                1u64
+            } else if media.ends_with("/*") {
+                let prefix = media[0u64..(media.len() - 1u64)].clone()
+                if cand.starts_with(prefix) { 2u64 } else { 0u64 }
+            } else {
+                0u64
+            }
+            if specificity > 0u64 {
+                let score = (q * 10u64) + specificity
+                if score > best_score {
+                    best_score = score
+                    best_match = Option.Some(offered[i].clone())
+                }
+            }
+        }
+    }
+    best_match
+}
+
+/// Format a single Server-Sent Events (SSE) frame.
+pub fn format_sse_event(event: str, data: str, id: str) -> str {
+    let out = std.bytes.Bytes.new()
+    if !id.is_empty() {
+        out.push_str("id: ")
+        out.push_str(strip_crlf(id))
+        out.push_str("\n")
+    }
+    if !event.is_empty() {
+        out.push_str("event: ")
+        out.push_str(strip_crlf(event))
+        out.push_str("\n")
+    }
+    let lines = data.split("\n")
+    for line in lines {
+        out.push_str("data: ")
+        out.push_str(strip_crlf(line))
+        out.push_str("\n")
+    }
+    out.push_str("\n")
+    try {
+        out.to_str()?
+    } catch {
+        std.Malformed { .. } => "data: \n\n",
+    }
+}

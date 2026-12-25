@@ -1,0 +1,351 @@
+namespace sepsis
+
+/// Per-request context passed to handlers and middleware — mirrors Go Gin's `*gin.Context`.
+pub struct Context {
+    pub req: Request,
+    pub res: Response,
+    pub params: Map<str, str>,
+    pub keys: Map<str, str>,
+    pub aborted: bool,
+    pub handler: str,
+    pub full_path: str,
+    pub index: u64,
+    pub trusted_proxies: Vec<str>,
+    pub error_message: str,
+}
+
+pub fn Context.new(move req: Request, move params: Map<str, str>, handler: str) -> Context {
+    let full_path = req.path.clone()
+    Context {
+        req,
+        res: Response.new(200u16),
+        params,
+        keys: Map.new<str, str>(),
+        aborted: false,
+        handler: handler.clone(),
+        full_path,
+        index: 0u64,
+        trusted_proxies: [],
+        error_message: "",
+    }
+}
+
+// --- Request inspection helpers ---
+
+pub fn Context.method(c: Context) -> Method {
+    c.req.method
+}
+
+pub fn Context.path(c: Context) -> str {
+    c.req.path.clone()
+}
+
+pub fn Context.raw_query(c: Context) -> str {
+    c.req.raw_query.clone()
+}
+
+/// Return the path parameter `:name`, or `""` if missing.
+pub fn Context.param(c: Context, key: str) -> str {
+    c.params.lookup(key) ?? ""
+}
+
+/// Return the query parameter `?key=...`, or `""` if missing.
+pub fn Context.query(c: Context, key: str) -> str {
+    c.req.query.lookup(key) ?? ""
+}
+
+/// Return all values for a repeated query parameter `?tag=a&tag=b`.
+pub fn Context.query_array(c: Context, key: str) -> Vec<str> {
+    if c.req.query_all.get_view(key) is .Some(vals) {
+        return vals.to_owned()
+    }
+    []
+}
+
+/// Return a map of first query values (Gin `QueryMap`/`BindQuery`).
+pub fn Context.bind_query(c: Context) -> Map<str, str> {
+    c.req.query.clone()
+}
+
+/// Return the query parameter `?key=...`, or `fallback` if missing.
+pub fn Context.default_query(c: Context, key: str, fallback: str) -> str {
+    c.req.query.lookup(key) ?? fallback.clone()
+}
+
+/// Case-insensitive request header lookup (first value).
+pub fn Context.header(c: Context, key: str) -> str {
+    c.req.get_header(key) ?? ""
+}
+
+/// Case-insensitive multi-value request header lookup.
+pub fn Context.header_values(c: Context, key: str) -> Vec<str> {
+    c.req.header_values(key)
+}
+
+/// Return lowercase-keyed map of request headers (last value wins).
+pub fn Context.bind_header(c: Context) -> Map<str, str> {
+    let out = Map.new<str, str>()
+    for i in 0u64..c.req.headers.len() {
+        out.insert(c.req.headers[i].key.clone(), c.req.headers[i].value.clone())
+    }
+    out
+}
+
+/// Return the raw request body as a string.
+pub fn Context.body_str(c: Context) -> str {
+    c.req.body.clone()
+}
+
+/// Decode the request body from JSON into `T` using `std.json.decode`.
+pub fn Context.bind_json<T: std.Json>(c: Context) -> T fails { std.json.Bad } {
+    std.json.decode<T>(c.req.body)?
+}
+
+/// Parse `application/x-www-form-urlencoded` body into a multi-value map.
+pub fn Context.bind_form(c: Context) -> Map<str, Vec<str>> {
+    parse_form(c.req.body)
+}
+
+/// Return the first value of a form field from an urlencoded body.
+pub fn Context.post_form(c: Context, key: str) -> str {
+    let form = parse_form(c.req.body)
+    if form.get_view(key) is .Some(vals) {
+        if vals.len() > 0u64 {
+            return vals[0u64].clone()
+        }
+    }
+    ""
+}
+
+/// Return all values of a repeated form field from an urlencoded body.
+pub fn Context.post_form_array(c: Context, key: str) -> Vec<str> {
+    let form = parse_form(c.req.body)
+    if form.get_view(key) is .Some(vals) {
+        return vals.to_owned()
+    }
+    []
+}
+
+/// Parse a `multipart/form-data` request body including uploaded files.
+pub fn Context.multipart_form(c: Context) -> Vec<MultipartPart> fails { ParseError } {
+    let ct = c.header("content-type")
+    parse_multipart(ct, c.req.body)?
+}
+
+/// Return the value of a named cookie from the `Cookie` request header.
+pub fn Context.cookie(c: Context, name: str) -> Option<str> {
+    let cookies = parse_cookies(c.header("cookie"))
+    cookies.lookup(name)
+}
+
+/// Append a `Set-Cookie` response header with full attributes.
+pub fn Context.set_cookie(mut c: Context, name: str, value: str, opts: CookieOptions) {
+    let header_val = format_set_cookie(name, value, opts)
+    c.res.add_header("set-cookie", header_val)
+}
+
+/// Determine the client IP, honoring `X-Forwarded-For` / `X-Real-IP` only when
+/// `remote_addr` matches one of `trusted_proxies`.
+pub fn Context.client_ip(c: Context) -> str {
+    let remote = c.req.remote_addr.clone()
+    let is_trusted = !remote.is_empty() && c.trusted_proxies.contains(remote)
+    if is_trusted {
+        let xff = c.header("x-forwarded-for")
+        if !xff.is_empty() {
+            let parts = xff.split(",")
+            if parts.len() > 0u64 {
+                let first = parts[0u64].trim()
+                if !first.is_empty() {
+                    return first
+                }
+            }
+        }
+        let xri = c.header("x-real-ip")
+        if !xri.trim().is_empty() {
+            return xri.trim()
+        }
+    }
+    if remote.is_empty() { "unknown" } else { remote }
+}
+
+/// Select the best response media type based on the request's `Accept` header.
+pub fn Context.negotiate(c: Context, offered: Vec<str>) -> Option<str> {
+    negotiate_accept(c.header("accept"), offered)
+}
+
+// --- Per-request key-value store ---
+
+pub fn Context.set(mut c: Context, key: str, value: str) {
+    c.keys.insert(key.clone(), value.clone())
+}
+
+pub fn Context.get_str(c: Context, key: str) -> Option<str> {
+    c.keys.lookup(key)
+}
+
+pub fn Context.must_get(c: Context, key: str) -> str {
+    c.keys.lookup(key) ?? ""
+}
+
+// --- Response builders ---
+
+pub fn Context.status(mut c: Context, code: u16) {
+    c.res.status = code
+}
+
+pub fn Context.set_header(mut c: Context, key: str, value: str) {
+    c.res.set_header(key, value)
+}
+
+pub fn Context.add_header(mut c: Context, key: str, value: str) {
+    c.res.add_header(key, value)
+}
+
+pub fn Context.enable_chunked(mut c: Context) {
+    c.res.chunked = true
+}
+
+pub fn Context.data(mut c: Context, code: u16, content_type: str, body: str) {
+    c.res.status = code
+    c.res.set_header("content-type", content_type)
+    c.res.body.clear()
+    c.res.body.push_str(body)
+}
+
+pub fn Context.data_bytes(mut c: Context, code: u16, content_type: str, bytes: [u8]) {
+    c.res.status = code
+    c.res.set_header("content-type", content_type)
+    c.res.body.clear()
+    c.res.body.push_bytes(bytes)
+}
+
+pub fn Context.string(mut c: Context, code: u16, text: str) {
+    c.data(code, "text/plain; charset=utf-8", text)
+}
+
+pub fn Context.html(mut c: Context, code: u16, markup: str) {
+    c.data(code, "text/html; charset=utf-8", markup)
+}
+
+pub fn Context.json(mut c: Context, code: u16, raw_json: str) {
+    c.data(code, "application/json; charset=utf-8", raw_json)
+}
+
+/// Encode a `@derive(std.Json)` value directly into a JSON HTTP response.
+pub fn Context.json_val<T: std.Json>(mut c: Context, code: u16, value: T) {
+    let encoded = std.json.encode<T>(value)
+    c.data(code, "application/json; charset=utf-8", encoded)
+}
+
+/// Initialize a Server-Sent Events (SSE) streaming response.
+pub fn Context.sse_init(mut c: Context) {
+    c.res.status = 200u16
+    c.res.set_header("content-type", "text/event-stream; charset=utf-8")
+    c.res.set_header("cache-control", "no-cache")
+    c.res.chunked = true
+    c.res.body.clear()
+}
+
+/// Append a formatted SSE frame (`id`, `event`, `data`) to the response buffer.
+pub fn Context.sse_event(mut c: Context, event: str, data: str, id: str) {
+    let frame = format_sse_event(event, data, id)
+    c.res.body.push_str(frame)
+}
+
+pub fn Context.redirect(mut c: Context, code: u16, location: str) {
+    c.res.status = code
+    c.res.set_header("location", location)
+    c.res.body.clear()
+}
+
+pub fn Context.no_content(mut c: Context) {
+    c.res.status = 204u16
+    c.res.body.clear()
+}
+
+// --- Middleware flow control ---
+
+/// Advance the middleware cursor to the next step.
+pub fn Context.next(mut c: Context) {
+    c.index = c.index + 1u64
+}
+
+pub fn Context.abort(mut c: Context) {
+    c.aborted = true
+}
+
+pub fn Context.is_aborted(c: Context) -> bool {
+    c.aborted
+}
+
+pub fn Context.abort_with_status(mut c: Context, code: u16) {
+    c.res.status = code
+    c.aborted = true
+}
+
+/// Return the path parameter `:name` parsed as `i64`.
+pub fn Context.param_i64(c: Context, key: str) -> i64 fails { std.Malformed, std.Overflow } {
+    let raw = c.param(key)
+    std.num.parse_i64(raw)?
+}
+
+/// Return the query parameter `?key=...` parsed as `i64`.
+pub fn Context.query_i64(c: Context, key: str) -> i64 fails { std.Malformed, std.Overflow } {
+    let raw = c.query(key)
+    std.num.parse_i64(raw)?
+}
+
+/// Return the query parameter `?key=...` parsed as `bool` (`true`/`1`/`yes`/`on`).
+pub fn Context.query_bool(c: Context, key: str, fallback: bool) -> bool {
+    let raw = to_lower_ascii(c.query(key).trim())
+    if raw.is_empty() {
+        return fallback
+    }
+    raw == "true" || raw == "1" || raw == "yes" || raw == "on"
+}
+
+/// Case-insensitive request header lookup with fallback default.
+pub fn Context.header_or(c: Context, key: str, fallback: str) -> str {
+    c.req.get_header(key) ?? fallback.clone()
+}
+
+/// Shorthand `200 OK` JSON response.
+pub fn Context.ok_json(mut c: Context, raw_json: str) {
+    c.json(200u16, raw_json)
+}
+
+/// Shorthand `201 Created` JSON response.
+pub fn Context.created_json(mut c: Context, raw_json: str) {
+    c.json(201u16, raw_json)
+}
+
+/// Shorthand `400 Bad Request` JSON error response.
+pub fn Context.bad_request(mut c: Context, message: str) {
+    c.abort_with_status_json(400u16, "{\"error\":\"$message\"}")
+}
+
+/// Shorthand `401 Unauthorized` JSON error response.
+pub fn Context.unauthorized(mut c: Context, message: str) {
+    c.abort_with_status_json(401u16, "{\"error\":\"$message\"}")
+}
+
+/// Shorthand `403 Forbidden` JSON error response.
+pub fn Context.forbidden(mut c: Context, message: str) {
+    c.abort_with_status_json(403u16, "{\"error\":\"$message\"}")
+}
+
+/// Shorthand `404 Not Found` JSON error response.
+pub fn Context.not_found(mut c: Context, message: str) {
+    c.abort_with_status_json(404u16, "{\"error\":\"$message\"}")
+}
+
+/// Shorthand `500 Internal Server Error` JSON error response.
+pub fn Context.internal_error(mut c: Context, message: str) {
+    c.abort_with_status_json(500u16, "{\"error\":\"$message\"}")
+}
+
+/// Abort the request with `code` and JSON error message.
+pub fn Context.abort_with_status_json(mut c: Context, code: u16, raw_json: str) {
+    c.json(code, raw_json)
+    c.aborted = true
+}

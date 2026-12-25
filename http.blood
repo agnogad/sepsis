@@ -1,0 +1,766 @@
+namespace sepsis
+
+/// HTTP request method supported by sepsis.
+@derive(Copy, Eq, Hash, Show)
+pub enum Method {
+    Get,
+    Post,
+    Put,
+    Delete,
+    Patch,
+    Head,
+    Options,
+    Any,
+}
+
+/// Convert an HTTP method token to a typed `Method`.
+pub fn parse_method(raw: str) -> Method fails { ParseError } {
+    match raw {
+        "GET" => .Get,
+        "POST" => .Post,
+        "PUT" => .Put,
+        "DELETE" => .Delete,
+        "PATCH" => .Patch,
+        "HEAD" => .Head,
+        "OPTIONS" => .Options,
+        _ => fail ParseError.InvalidMethod { method: raw.clone() },
+    }
+}
+
+/// Canonical uppercase wire name for a `Method`.
+pub fn Method.as_str(m: Method) -> str {
+    match m {
+        .Get => "GET",
+        .Post => "POST",
+        .Put => "PUT",
+        .Delete => "DELETE",
+        .Patch => "PATCH",
+        .Head => "HEAD",
+        .Options => "OPTIONS",
+        .Any => "ANY",
+    }
+}
+
+/// Standard HTTP reason phrase for a status code.
+pub fn status_text(code: u16) -> str {
+    match code {
+        200 => "OK",
+        201 => "Created",
+        202 => "Accepted",
+        204 => "No Content",
+        206 => "Partial Content",
+        301 => "Moved Permanently",
+        302 => "Found",
+        304 => "Not Modified",
+        307 => "Temporary Redirect",
+        308 => "Permanent Redirect",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        403 => "Forbidden",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        408 => "Request Timeout",
+        409 => "Conflict",
+        413 => "Payload Too Large",
+        415 => "Unsupported Media Type",
+        416 => "Range Not Satisfiable",
+        422 => "Unprocessable Entity",
+        429 => "Too Many Requests",
+        431 => "Request Header Fields Too Large",
+        500 => "Internal Server Error",
+        502 => "Bad Gateway",
+        503 => "Service Unavailable",
+        504 => "Gateway Timeout",
+        _ => "Unknown",
+    }
+}
+
+/// Protocol resource limits enforced during HTTP/1.1 parsing.
+@derive(Copy, Eq, Show)
+pub struct HttpLimits {
+    pub max_body_size: u64 = 1048576u64,
+    pub max_headers: u64 = 64u64,
+    pub max_header_bytes: u64 = 16384u64,
+    pub max_url_len: u64 = 4096u64,
+}
+
+pub fn HttpLimits.default() -> HttpLimits {
+    HttpLimits {
+        max_body_size: 1048576u64,
+        max_headers: 64u64,
+        max_header_bytes: 16384u64,
+        max_url_len: 4096u64,
+    }
+}
+
+/// Error returned when parsing a raw HTTP/1.1 request fails.
+@derive(Eq, Show)
+pub enum ParseError {
+    Empty,
+    MalformedRequestLine,
+    InvalidMethod { method: str },
+    InvalidHeader { line: str },
+    InvalidContentLength { value: str },
+    IncompleteBody,
+    UrlTooLong,
+    TooManyHeaders,
+    HeaderTooLarge,
+    BodyTooLarge,
+    InvalidChunked,
+    RequestSmuggling { reason: str },
+    CrlfInjection,
+}
+
+/// Case-insensitive multi-value header pair.
+pub struct HeaderPair {
+    pub key: str,
+    pub value: str,
+}
+
+/// Parsed HTTP/1.1 request with multi-value headers and query parameters.
+pub struct Request {
+    pub method: Method,
+    pub path: str,
+    pub raw_query: str,
+    pub query: Map<str, str>,
+    pub query_all: Map<str, Vec<str>>,
+    pub version: str,
+    pub headers: Vec<HeaderPair>,
+    pub body: str,
+    pub raw_body: std.bytes.Bytes,
+    pub remote_addr: str,
+}
+
+/// Check whether `s` contains CR (`\r`) or LF (`\n`) bytes.
+pub fn has_crlf(s: str) -> bool {
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b == 13u8 || b == 10u8 {
+            return true
+        }
+    }
+    false
+}
+
+/// Strip CR and LF bytes to prevent CRLF header injection.
+pub fn strip_crlf(s: str) -> str from {} {
+    if !has_crlf(s) {
+        return s.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b != 13u8 && b != 10u8 {
+            out.push_byte(b)
+        }
+    }
+    try {
+        out.to_str()?
+    } catch {
+        std.Malformed { .. } => s.replace("\r", "").replace("\n", ""),
+    }
+}
+
+/// Convert `Bytes` to owned `str`, failing explicitly on invalid UTF-8.
+pub fn bytes_to_str(b: std.bytes.Bytes) -> str fails { std.Malformed } {
+    b.to_str()?
+}
+
+/// Return the first value matching `key` (case-insensitive) from a header list.
+pub fn find_header_first(headers: Vec<HeaderPair>, key: str) -> Option<str> {
+    let lk = to_lower_ascii(key)
+    for i in 0u64..headers.len() {
+        if headers[i].key == lk {
+            return Option.Some(headers[i].value.clone())
+        }
+    }
+    Option.None
+}
+
+/// Return all values matching `key` (case-insensitive) from a header list.
+pub fn find_header_all(headers: Vec<HeaderPair>, key: str) -> Vec<str> {
+    let lk = to_lower_ascii(key)
+    let out: Vec<str> = []
+    for i in 0u64..headers.len() {
+        if headers[i].key == lk {
+            out.push(headers[i].value.clone())
+        }
+    }
+    out
+}
+
+pub fn Request.get_header(r: Request, key: str) -> Option<str> {
+    find_header_first(r.headers, key)
+}
+
+pub fn Request.header_values(r: Request, key: str) -> Vec<str> {
+    find_header_all(r.headers, key)
+}
+
+/// Determine whether the request asks for HTTP/1.1 persistent connection (keep-alive).
+pub fn Request.wants_keep_alive(r: Request) -> bool {
+    let conn = r.get_header("connection")
+    if conn is .Some(v) {
+        let lv = to_lower_ascii(v)
+        if lv.contains("close") {
+            return false
+        }
+        if lv.contains("keep-alive") {
+            return true
+        }
+    }
+    r.version == "HTTP/1.1"
+}
+
+/// Outgoing HTTP/1.1 response supporting multi-value headers (e.g. multiple `Set-Cookie`).
+pub struct Response {
+    pub status: u16,
+    pub headers: Vec<HeaderPair>,
+    pub body: std.bytes.Bytes,
+    pub chunked: bool,
+}
+
+pub fn Response.new(status: u16) -> Response {
+    Response {
+        status,
+        headers: [],
+        body: std.bytes.Bytes.new(),
+        chunked: false,
+    }
+}
+
+/// Replace all headers matching `key` (case-insensitive) with a single value (CRLF-sanitized).
+pub fn Response.set_header(mut r: Response, key: str, value: str) {
+    let k = strip_crlf(to_lower_ascii(key))
+    let v = strip_crlf(value)
+    let next: Vec<HeaderPair> = []
+    for i in 0u64..r.headers.len() {
+        if r.headers[i].key != k {
+            next.push(HeaderPair {
+                key: r.headers[i].key.clone(),
+                value: r.headers[i].value.clone(),
+            })
+        }
+    }
+    next.push(HeaderPair { key: move k, value: move v })
+    r.headers = next
+}
+
+/// Append a header without removing existing entries with the same name (e.g. `Set-Cookie`).
+pub fn Response.add_header(mut r: Response, key: str, value: str) {
+    let k = strip_crlf(to_lower_ascii(key))
+    let v = strip_crlf(value)
+    r.headers.push(HeaderPair { key: move k, value: move v })
+}
+
+pub fn Response.get_header(r: Response, key: str) -> Option<str> {
+    find_header_first(r.headers, key)
+}
+
+pub fn Response.header_values(r: Response, key: str) -> Vec<str> {
+    find_header_all(r.headers, key)
+}
+
+/// Encode raw bytes using HTTP/1.1 `Transfer-Encoding: chunked`.
+pub fn encode_chunked(data: [u8], chunk_size: u64) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    let step = if chunk_size == 0u64 { 1024u64 } else { chunk_size }
+    let total = data.len()
+    loop (pos: u64 = 0u64) {
+        if pos >= total {
+            break
+        }
+        let end = if pos + step < total { pos + step } else { total }
+        let len = end - pos
+        push_hex_u64(mut out, len)
+        out.push_str("\r\n")
+        out.push_bytes(data[pos..end])
+        out.push_str("\r\n")
+        continue(end)
+    }
+    out.push_str("0\r\n\r\n")
+    out
+}
+
+pub fn push_hex_u64(mut out: std.bytes.Bytes, n: u64) {
+    if n == 0u64 {
+        out.push_byte(48u8)
+        return
+    }
+    let digits = std.bytes.Bytes.new()
+    loop (v: u64 = n) {
+        if v == 0u64 {
+            break
+        }
+        let nib = v % 16u64
+        let ch = if nib < 10u64 {
+            (48u64 + nib).to_u8()
+        } else {
+            (87u64 + nib).to_u8()
+        }
+        digits.push_byte(ch)
+        continue(v / 16u64)
+    }
+    let dv = digits.view_of()
+    let dlen = dv.len()
+    for i in 0u64..dlen {
+        out.push_byte(dv[dlen - 1u64 - i])
+    }
+}
+
+/// Decode an HTTP/1.1 `Transfer-Encoding: chunked` body.
+pub fn decode_chunked(raw: str, max_body_size: u64) -> str fails { ParseError } {
+    let out = std.bytes.Bytes.new()
+    let n = raw.len()
+    loop (pos: u64 = 0u64) {
+        if pos >= n {
+            fail ParseError.InvalidChunked
+        }
+        let line_end = try {
+            raw.find_from("\r\n", pos)?
+        } catch {
+            NotFound { .. } => fail ParseError.InvalidChunked,
+        }
+        let size_token = raw[pos..line_end].clone()
+        let semi_pos: Option<u64> = try {
+            Option.Some(size_token.find(";")?)
+        } catch {
+            NotFound { .. } => Option.None,
+        }
+        let hex_str = if semi_pos is .Some(si) {
+            size_token[0u64..si].trim()
+        } else {
+            size_token.trim()
+        }
+        let chunk_len = parse_hex_u64(hex_str)?
+        let data_start = line_end + 2u64
+        if chunk_len == 0u64 {
+            if data_start + 2u64 > n {
+                fail ParseError.InvalidChunked
+            }
+            break
+        }
+        if out.len() + chunk_len > max_body_size {
+            fail ParseError.BodyTooLarge
+        }
+        let data_end = data_start + chunk_len
+        if data_end + 2u64 > n {
+            fail ParseError.InvalidChunked
+        }
+        if raw.byte(data_end) != 13u8 || raw.byte(data_end + 1u64) != 10u8 {
+            fail ParseError.InvalidChunked
+        }
+        out.push_str(raw[data_start..data_end].clone())
+        continue(data_end + 2u64)
+    }
+    try {
+        out.to_str()?
+    } catch {
+        std.Malformed { .. } => fail ParseError.InvalidChunked,
+    }
+}
+
+fn parse_hex_u64(s: str) -> u64 fails { ParseError } {
+    if s.is_empty() {
+        fail ParseError.InvalidChunked
+    }
+    loop (i: u64 = 0u64, acc: u64 = 0u64) {
+        if i >= s.len() {
+            break acc
+        }
+        if acc > 0x0fffffffffffffffu64 {
+            fail ParseError.InvalidChunked
+        }
+        let d = hex_val(s.byte(i))
+        if d is .Some(v) {
+            continue(i + 1u64, (acc * 16u64) + v.to_u64())
+        }
+        fail ParseError.InvalidChunked
+    }
+}
+
+/// Serialize a response into HTTP/1.1 wire bytes (default: `GET`, `Connection: close`).
+pub fn Response.to_bytes(r: Response) -> std.bytes.Bytes {
+    r.to_bytes_opts(.Get, false)
+}
+
+/// Serialize a response respecting `HEAD` (no body) and `keep_alive` (`Connection` header).
+pub fn Response.to_bytes_opts(r: Response, req_method: Method, keep_alive: bool) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(r.body.len() + 256u64)
+    let reason = status_text(r.status)
+    out.push_str("HTTP/1.1 ")
+    out.push_u64(r.status.to_u64())
+    out.push_str(" ")
+    out.push_str(reason)
+    out.push_str("\r\n")
+
+    let has_content_len = false
+    let has_transfer_enc = false
+    let has_connection = false
+    for i in 0u64..r.headers.len() {
+        let k = r.headers[i].key
+        let v = r.headers[i].value
+        if k == "content-length" {
+            has_content_len = true
+        }
+        if k == "transfer-encoding" {
+            has_transfer_enc = true
+        }
+        if k == "connection" {
+            has_connection = true
+        }
+        out.push_str(k)
+        out.push_str(": ")
+        out.push_str(v)
+        out.push_str("\r\n")
+    }
+
+    if r.chunked && !has_transfer_enc {
+        out.push_str("transfer-encoding: chunked\r\n")
+    } else if !has_content_len && !has_transfer_enc {
+        out.push_str("content-length: ")
+        out.push_u64(r.body.len())
+        out.push_str("\r\n")
+    }
+    if !has_connection {
+        if keep_alive {
+            out.push_str("connection: keep-alive\r\n")
+        } else {
+            out.push_str("connection: close\r\n")
+        }
+    }
+    out.push_str("\r\n")
+
+    if req_method != .Head && r.status != 204u16 && r.status != 304u16 {
+        if r.chunked {
+            let enc = encode_chunked(r.body.view_of(), 1024u64)
+            out.push_bytes(enc.view_of())
+        } else {
+            out.push_bytes(r.body.view_of())
+        }
+    }
+    out
+}
+
+/// Convert ASCII uppercase letters in `s` to lowercase (zero-alloc fast-path if already lowercase).
+pub fn to_lower_ascii(s: str) -> str from {} {
+    let needs_lower = for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b >= 65u8 && b <= 90u8 {
+            break true
+        }
+    } else {
+        false
+    }
+    if !needs_lower {
+        return s.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b >= 65u8 && b <= 90u8 {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    try {
+        out.to_str()?
+    } catch {
+        std.Malformed { .. } => s.clone(),
+    }
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    if b >= 48u8 && b <= 57u8 {
+        return Option.Some(b - 48u8)
+    }
+    if b >= 65u8 && b <= 70u8 {
+        return Option.Some(b - 55u8)
+    }
+    if b >= 97u8 && b <= 102u8 {
+        return Option.Some(b - 87u8)
+    }
+    Option.None
+}
+
+/// Decode URL percent-encoding (`%20`, `%2F`, and `+` as space for query strings).
+pub fn url_decode(s: str, plus_as_space: bool) -> str from {} {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let n = s.len()
+    loop (i: u64 = 0u64) {
+        if i >= n {
+            break
+        }
+        let b = s.byte(i)
+        if plus_as_space && b == 43u8 {
+            out.push_byte(32u8)
+            continue(i + 1u64)
+        }
+        if b == 37u8 && i + 2u64 < n {
+            let hi = hex_val(s.byte(i + 1u64))
+            let lo = hex_val(s.byte(i + 2u64))
+            if hi is .Some(h) && lo is .Some(l) {
+                out.push_byte((h * 16u8) + l)
+                continue(i + 3u64)
+            }
+        }
+        out.push_byte(b)
+        continue(i + 1u64)
+    }
+    try {
+        out.to_str()?
+    } catch {
+        std.Malformed { .. } => s.clone(),
+    }
+}
+
+/// Parse a raw query string into first-value and multi-value maps.
+pub fn parse_query_all(raw_query: str) -> Map<str, Vec<str>> {
+    let params = Map.new<str, Vec<str>>()
+    if raw_query.is_empty() {
+        return params
+    }
+    let pairs = raw_query.split("&")
+    for pair in pairs {
+        if pair.is_empty() {
+            continue
+        }
+        let eq: Option<u64> = try {
+            Option.Some(pair.find("=")?)
+        } catch {
+            NotFound { .. } => Option.None,
+        }
+        let k = if eq is .Some(idx) {
+            url_decode(pair[0u64..idx].clone(), true)
+        } else {
+            url_decode(pair, true)
+        }
+        let v = if eq is .Some(idx) {
+            url_decode(pair[(idx + 1u64)..pair.len()].clone(), true)
+        } else {
+            ""
+        }
+        if params.get_view(k) is .Some(existing) {
+            let updated: Vec<str> = existing.to_owned()
+            updated.push(move v)
+            params.insert(move k, move updated)
+        } else {
+            let list: Vec<str> = []
+            list.push(move v)
+            params.insert(move k, move list)
+        }
+    }
+    params
+}
+
+/// Parse a raw query string like `a=1&b=hello+world` into a first-value map.
+pub fn parse_query(raw_query: str) -> Map<str, str> {
+    let out = Map.new<str, str>()
+    let all = parse_query_all(raw_query)
+    let keys = all.keys_view()
+    for i in 0u64..keys.len() {
+        let k = keys[i]
+        if all.get_view(k) is .Some(vals) {
+            if vals.len() > 0u64 {
+                out.insert(k.clone(), vals[0u64].clone())
+            }
+        }
+    }
+    out
+}
+
+/// Clean a URL path by resolving `.` and `..` segments without escaping root `/`.
+pub fn clean_path(path: str) -> str {
+    let raw_segs = path.split("/")
+    let stack: Vec<str> = []
+    for seg in raw_segs {
+        if seg.is_empty() || seg == "." {
+            continue
+        }
+        if seg == ".." {
+            if stack.len() > 0u64 {
+                stack.truncate(stack.len() - 1u64)
+            }
+            continue
+        }
+        stack.push(seg.clone())
+    }
+    if stack.len() == 0u64 {
+        return "/"
+    }
+    let out = std.bytes.Bytes.new()
+    for s in stack {
+        out.push_str("/")
+        out.push_str(s)
+    }
+    try {
+        out.to_str()?
+    } catch {
+        std.Malformed { .. } => "/",
+    }
+}
+
+/// Return true if a raw request path does not attempt directory traversal.
+pub fn is_safe_path(path: str) -> bool {
+    let decoded = url_decode(path, false)
+    if decoded.contains("..") {
+        return false
+    }
+    if decoded.contains("\\") {
+        return false
+    }
+    if has_crlf(decoded) {
+        return false
+    }
+    for i in 0u64..decoded.len() {
+        if decoded.byte(i) == 0u8 {
+            return false
+        }
+    }
+    true
+}
+
+/// Parse an HTTP/1.1 request using default protocol limits.
+pub fn parse_request(raw: str) -> Request fails { ParseError } {
+    parse_request_with_limits(raw, HttpLimits.default())?
+}
+
+/// Parse an HTTP/1.1 request enforcing `HttpLimits`, chunked decoding, and smuggling checks.
+pub fn parse_request_with_limits(raw: str, limits: HttpLimits) -> Request fails { ParseError } {
+    if raw.is_empty() {
+        fail ParseError.Empty
+    }
+
+    let header_end = try {
+        raw.find("\r\n\r\n")?
+    } catch {
+        NotFound { .. } => fail ParseError.MalformedRequestLine,
+    }
+    if header_end > limits.max_header_bytes {
+        fail ParseError.HeaderTooLarge
+    }
+
+    let head = raw[0u64..header_end].clone()
+    let raw_body_str = raw[(header_end + 4u64)..raw.len()].clone()
+    let lines = head.split("\r\n")
+    if lines.len() == 0u64 {
+        fail ParseError.Empty
+    }
+
+    let req_line = lines[0u64]
+    let parts = req_line.split(" ")
+    if parts.len() < 3u64 {
+        fail ParseError.MalformedRequestLine
+    }
+
+    let method = parse_method(parts[0u64])?
+    let target = parts[1u64]
+    if target.len() > limits.max_url_len {
+        fail ParseError.UrlTooLong
+    }
+    let version = parts[2u64].clone()
+    if !version.starts_with("HTTP/1.") {
+        fail ParseError.MalformedRequestLine
+    }
+
+    let path = target.clone()
+    let raw_query = ""
+    let qpos: Option<u64> = try {
+        Option.Some(target.find("?")?)
+    } catch {
+        NotFound { .. } => Option.None,
+    }
+    if qpos is .Some(idx) {
+        path = target[0u64..idx].clone()
+        raw_query = target[(idx + 1u64)..target.len()].clone()
+    }
+
+    let headers: Vec<HeaderPair> = []
+    let cl_count = 0u64
+    let cl_value: Option<u64> = Option.None
+    let is_chunked = false
+
+    for i in 1u64..lines.len() {
+        let line = lines[i]
+        if line.is_empty() {
+            continue
+        }
+        if headers.len() >= limits.max_headers {
+            fail ParseError.TooManyHeaders
+        }
+        let colon = try {
+            line.find(":")?
+        } catch {
+            NotFound { .. } => fail ParseError.InvalidHeader { line: line.clone() },
+        }
+        let k = to_lower_ascii(line[0u64..colon].trim())
+        let v = line[(colon + 1u64)..line.len()].trim()
+        if has_crlf(k) || has_crlf(v) {
+            fail ParseError.CrlfInjection
+        }
+        if k == "content-length" {
+            let parsed_cl = try {
+                std.num.parse_u64(v)?
+            } catch {
+                std.Malformed { .. } => fail ParseError.InvalidContentLength { value: v.clone() },
+                std.Overflow { .. } => fail ParseError.InvalidContentLength { value: v.clone() },
+            }
+            if cl_count > 0u64 {
+                if cl_value is .Some(prev) {
+                    if prev != parsed_cl {
+                        fail ParseError.RequestSmuggling { reason: "conflicting content-length" }
+                    }
+                }
+            }
+            cl_count = cl_count + 1u64
+            cl_value = Option.Some(parsed_cl)
+        }
+        if k == "transfer-encoding" {
+            let lv = to_lower_ascii(v)
+            if lv.contains("chunked") {
+                is_chunked = true
+            }
+        }
+        headers.push(HeaderPair { key: move k, value: move v })
+    }
+
+    if is_chunked && cl_count > 0u64 {
+        fail ParseError.RequestSmuggling { reason: "both transfer-encoding and content-length" }
+    }
+
+    let body = if is_chunked {
+        decode_chunked(raw_body_str, limits.max_body_size)?
+    } else if cl_value is .Some(expected) {
+        if expected > limits.max_body_size {
+            fail ParseError.BodyTooLarge
+        }
+        if raw_body_str.len() < expected {
+            fail ParseError.IncompleteBody
+        }
+        raw_body_str[0u64..expected].clone()
+    } else {
+        if raw_body_str.len() > limits.max_body_size {
+            fail ParseError.BodyTooLarge
+        }
+        raw_body_str
+    }
+
+    let raw_body = std.bytes.Bytes.new()
+    raw_body.push_str(body)
+
+    let query_all = parse_query_all(raw_query)
+    let query = parse_query(raw_query)
+    Request {
+        method,
+        path,
+        raw_query,
+        query,
+        query_all,
+        version,
+        headers,
+        body,
+        raw_body,
+        remote_addr: "",
+    }
+}

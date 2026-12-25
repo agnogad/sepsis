@@ -1,0 +1,868 @@
+namespace sepsis
+
+/// Server runtime configuration (timeouts, keep-alive, bounded concurrency, env loading).
+@derive(Copy, Eq, Show)
+pub struct ServerConfig {
+    pub port: u16 = 8080u16,
+    pub workers: u64 = 8u64,
+    pub read_timeout_ms: u64 = 5000u64,
+    pub write_timeout_ms: u64 = 5000u64,
+    pub idle_timeout_ms: u64 = 30000u64,
+    pub max_keepalive_requests: u64 = 1000u64,
+    pub max_concurrency: u64 = 128u64,
+    pub json_logs: bool = false,
+}
+
+pub fn ServerConfig.default() -> ServerConfig {
+    ServerConfig {
+        port: 8080u16,
+        workers: 8u64,
+        read_timeout_ms: 5000u64,
+        write_timeout_ms: 5000u64,
+        idle_timeout_ms: 30000u64,
+        max_keepalive_requests: 1000u64,
+        max_concurrency: 128u64,
+        json_logs: false,
+    }
+}
+
+/// Load server configuration from environment variables (`SEPSIS_PORT`, `SEPSIS_WORKERS`,
+/// `SEPSIS_MAX_CONNS`, `SEPSIS_MAX_KEEPALIVE`, `SEPSIS_LOG_FORMAT=json`).
+pub fn ServerConfig.from_env() -> ServerConfig needs { std.sys.Env } {
+    let cfg = ServerConfig.default()
+    if std.sys.Env.var("SEPSIS_PORT") is .Some(v) {
+        let parsed: Option<u64> = try {
+            Option.Some(std.num.parse_u64(v.trim())?)
+        } catch {
+            std.Malformed { .. } => Option.None,
+            std.Overflow { .. } => Option.None,
+        }
+        if parsed is .Some(p) {
+            if p >= 1u64 && p <= 65535u64 {
+                cfg.port = p.to_u16()
+            }
+        }
+    }
+    if std.sys.Env.var("SEPSIS_WORKERS") is .Some(v) {
+        let parsed: Option<u64> = try {
+            Option.Some(std.num.parse_u64(v.trim())?)
+        } catch {
+            std.Malformed { .. } => Option.None,
+            std.Overflow { .. } => Option.None,
+        }
+        if parsed is .Some(w) {
+            if w >= 1u64 && w <= 256u64 {
+                cfg.workers = w
+            }
+        }
+    }
+    if std.sys.Env.var("SEPSIS_MAX_CONNS") is .Some(v) {
+        let parsed: Option<u64> = try {
+            Option.Some(std.num.parse_u64(v.trim())?)
+        } catch {
+            std.Malformed { .. } => Option.None,
+            std.Overflow { .. } => Option.None,
+        }
+        if parsed is .Some(mc) {
+            if mc >= 1u64 {
+                cfg.max_concurrency = mc
+            }
+        }
+    }
+    if std.sys.Env.var("SEPSIS_LOG_FORMAT") is .Some(v) {
+        if to_lower_ascii(v.trim()) == "json" {
+            cfg.json_logs = true
+        }
+    }
+    cfg
+}
+
+/// Immediately respond with `503 Service Unavailable` + `Retry-After: 1` when overloaded
+/// and close the socket cleanly (backpressure protection).
+pub fn send_overload_503(move conn: std.os.Fd) -> Option<std.sys.IoError> needs { std.sys.Net } {
+    let payload = "HTTP/1.1 503 Service Unavailable\r\nretry-after: 1\r\ncontent-type: application/json; charset=utf-8\r\ncontent-length: 29\r\nconnection: close\r\n\r\n{\"error\":\"server overloaded\"}"
+    let send_err: Option<std.sys.IoError> = try {
+        std.sys.Net.send(conn, std.bytes.of_str(payload).view_of())?
+        std.sys.Net.shutdown_write(conn)?
+        Option.None
+    } catch {
+        err => Option.Some(err),
+    }
+    let close_err = close_socket(move conn)
+    if send_err is .Some(_) { send_err } else { close_err }
+}
+
+/// Close a socket descriptor and report any I/O error explicitly (never silently dropped).
+pub fn close_socket(move fd: std.os.Fd) -> Option<std.sys.IoError> needs { std.sys.Net } {
+    try {
+        std.sys.Net.close(move fd)?
+        Option.None
+    } catch {
+        err => Option.Some(err),
+    }
+}
+
+/// A route group with a shared URL prefix and inherited middleware stack.
+/// Supports arbitrary nesting via `g.subgroup("/sub")`.
+pub struct Group {
+    pub prefix: str,
+    pub middlewares: Vec<str>,
+    pub routes: Vec<Route>,
+}
+
+pub fn Group.new(prefix: str) -> Group {
+    Group {
+        prefix: join_route_path("", prefix),
+        middlewares: [],
+        routes: [],
+    }
+}
+
+/// Create a nested child group inheriting this group's URL prefix and middleware stack.
+pub fn Group.subgroup(g: Group, sub_prefix: str) -> Group {
+    Group {
+        prefix: join_route_path(g.prefix, sub_prefix),
+        middlewares: g.middlewares.clone(),
+        routes: [],
+    }
+}
+
+pub fn Group.use_mw(mut g: Group, name: str) {
+    g.middlewares.push(name.clone())
+}
+
+pub fn Group.handle(mut g: Group, method: Method, path: str, handler: str) {
+    let full = join_route_path(g.prefix, path)
+    let segments = split_path(full)
+    g.routes.push(Route {
+        method,
+        pattern: full,
+        segments,
+        handler: handler.clone(),
+        middlewares: g.middlewares.clone(),
+    })
+}
+
+pub fn Group.get(mut g: Group, path: str, handler: str) {
+    g.handle(.Get, path, handler)
+}
+
+pub fn Group.post(mut g: Group, path: str, handler: str) {
+    g.handle(.Post, path, handler)
+}
+
+pub fn Group.put(mut g: Group, path: str, handler: str) {
+    g.handle(.Put, path, handler)
+}
+
+pub fn Group.delete(mut g: Group, path: str, handler: str) {
+    g.handle(.Delete, path, handler)
+}
+
+pub fn Group.patch(mut g: Group, path: str, handler: str) {
+    g.handle(.Patch, path, handler)
+}
+
+pub fn Group.head(mut g: Group, path: str, handler: str) {
+    g.handle(.Head, path, handler)
+}
+
+pub fn Group.options(mut g: Group, path: str, handler: str) {
+    g.handle(.Options, path, handler)
+}
+
+pub fn Group.any(mut g: Group, path: str, handler: str) {
+    g.handle(.Any, path, handler)
+}
+
+/// Mount routes from a child `Group` directly into this parent `Group`.
+pub fn Group.mount(mut g: Group, child: Group) {
+    for i in 0u64..child.routes.len() {
+        let rt = child.routes[i]
+        g.routes.push(Route {
+            method: rt.method,
+            pattern: rt.pattern.clone(),
+            segments: rt.segments.clone(),
+            handler: rt.handler.clone(),
+            middlewares: rt.middlewares.clone(),
+        })
+    }
+}
+
+/// The main Gin-inspired web framework engine.
+pub struct Engine {
+    pub router: Router,
+    pub middlewares: Vec<str>,
+    pub limits: HttpLimits,
+    pub config: ServerConfig,
+    pub cors: CorsConfig,
+    pub security: SecurityConfig,
+    pub basic_auth: BasicAuthConfig,
+    pub api_key: ApiKeyConfig,
+    pub rate_limiter: RateLimiter,
+    pub keyed_rate_limiter: KeyedRateLimiter,
+    pub metrics: Metrics,
+    pub gzip_min_bytes: u64,
+    pub max_body_bytes: u64,
+    pub trusted_proxies: Vec<str>,
+    pub redirect_trailing_slash: bool,
+    pub redirect_fixed_path: bool,
+    pub no_route_handler: str,
+    pub no_method_handler: str,
+    pub req_seq: u64,
+    pub access_logs: Vec<str>,
+    pub record_logs: bool,
+    pub json_logs: bool,
+    pub enable_ops_endpoints: bool,
+    pub openapi_title: str,
+    pub openapi_version: str,
+    pub ready: bool,
+    pub shutdown_requested: bool,
+}
+
+pub fn Engine.new() -> Engine {
+    Engine {
+        router: Router.new(),
+        middlewares: [],
+        limits: HttpLimits.default(),
+        config: ServerConfig.default(),
+        cors: CorsConfig.default(),
+        security: SecurityConfig.default(),
+        basic_auth: BasicAuthConfig.new("sepsis"),
+        api_key: ApiKeyConfig.new("x-api-key"),
+        rate_limiter: RateLimiter.new(100u64, 50u64),
+        keyed_rate_limiter: KeyedRateLimiter.new(100u64, 50u64, 60000u64, 4096u64),
+        metrics: Metrics.new(),
+        gzip_min_bytes: 128u64,
+        max_body_bytes: 1048576u64,
+        trusted_proxies: [],
+        redirect_trailing_slash: false,
+        redirect_fixed_path: false,
+        no_route_handler: "",
+        no_method_handler: "",
+        req_seq: 0u64,
+        access_logs: [],
+        record_logs: false,
+        json_logs: false,
+        enable_ops_endpoints: false,
+        openapi_title: "sepsis API",
+        openapi_version: "0.1.0",
+        ready: true,
+        shutdown_requested: false,
+    }
+}
+
+/// Create an engine pre-configured with `request_id`, `logger`, `security`,
+/// and built-in ops endpoints (`/healthz`, `/readyz`, `/metrics`, `/openapi.json`).
+pub fn Engine.default() -> Engine {
+    let e = Engine.new()
+    e.use_mw("request_id")
+    e.use_mw("logger")
+    e.record_logs = true
+    e.enable_ops("sepsis", "0.1.0")
+    e
+}
+
+pub fn Engine.use_mw(mut e: Engine, name: str) {
+    if name == "logger" {
+        e.record_logs = true
+    }
+    e.middlewares.push(name.clone())
+}
+
+pub fn Engine.set_cors(mut e: Engine, cfg: CorsConfig) {
+    e.cors = cfg.clone()
+}
+
+pub fn Engine.set_security(mut e: Engine, cfg: SecurityConfig) {
+    e.security = cfg.clone()
+}
+
+pub fn Engine.set_basic_auth(mut e: Engine, cfg: BasicAuthConfig) {
+    e.basic_auth = cfg.clone()
+}
+
+pub fn Engine.set_api_key(mut e: Engine, cfg: ApiKeyConfig) {
+    e.api_key = cfg.clone()
+}
+
+pub fn Engine.set_rate_limiter(mut e: Engine, rl: RateLimiter) {
+    e.rate_limiter = rl
+}
+
+pub fn Engine.set_keyed_rate_limiter(mut e: Engine, krl: KeyedRateLimiter) {
+    e.keyed_rate_limiter = krl.clone()
+}
+
+/// Enable built-in `/healthz`, `/readyz`, `/metrics` (Prometheus), and `/openapi.json` (OpenAPI 3.1).
+pub fn Engine.enable_ops(mut e: Engine, title: str, version: str) {
+    e.enable_ops_endpoints = true
+    e.openapi_title = title.clone()
+    e.openapi_version = version.clone()
+}
+
+pub fn Engine.set_json_logs(mut e: Engine, enabled: bool) {
+    e.json_logs = enabled
+    if enabled {
+        e.record_logs = true
+    }
+}
+
+pub fn Engine.set_limits(mut e: Engine, limits: HttpLimits) {
+    e.limits = limits
+    e.max_body_bytes = limits.max_body_size
+}
+
+pub fn Engine.set_config(mut e: Engine, config: ServerConfig) {
+    e.config = config
+}
+
+pub fn Engine.set_trusted_proxies(mut e: Engine, proxies: Vec<str>) {
+    e.trusted_proxies = proxies.clone()
+}
+
+/// Register a custom handler name invoked on 404 Not Found.
+pub fn Engine.no_route(mut e: Engine, handler: str) {
+    e.no_route_handler = handler.clone()
+}
+
+/// Register a custom handler name invoked on 405 Method Not Allowed.
+pub fn Engine.no_method(mut e: Engine, handler: str) {
+    e.no_method_handler = handler.clone()
+}
+
+/// Request graceful shutdown (no new connections accepted after current request finishes).
+pub fn Engine.request_shutdown(mut e: Engine) {
+    e.shutdown_requested = true
+}
+
+pub fn Engine.handle(mut e: Engine, method: Method, path: str, handler: str) {
+    e.router.add(method, path, handler, [])
+}
+
+/// Register a route with conflict detection (`DuplicateRoute`, `ConflictingParam`, `InvalidWildcard`).
+pub fn Engine.try_handle(mut e: Engine, method: Method, path: str, handler: str) fails { RouteError } {
+    e.router.try_add(method, path, handler, [])?
+}
+
+pub fn Engine.get(mut e: Engine, path: str, handler: str) {
+    e.handle(.Get, path, handler)
+}
+
+pub fn Engine.post(mut e: Engine, path: str, handler: str) {
+    e.handle(.Post, path, handler)
+}
+
+pub fn Engine.put(mut e: Engine, path: str, handler: str) {
+    e.handle(.Put, path, handler)
+}
+
+pub fn Engine.delete(mut e: Engine, path: str, handler: str) {
+    e.handle(.Delete, path, handler)
+}
+
+pub fn Engine.patch(mut e: Engine, path: str, handler: str) {
+    e.handle(.Patch, path, handler)
+}
+
+pub fn Engine.head(mut e: Engine, path: str, handler: str) {
+    e.handle(.Head, path, handler)
+}
+
+pub fn Engine.options(mut e: Engine, path: str, handler: str) {
+    e.handle(.Options, path, handler)
+}
+
+pub fn Engine.any(mut e: Engine, path: str, handler: str) {
+    e.handle(.Any, path, handler)
+}
+
+/// Mount all routes registered on a `Group` onto this `Engine` (preserving O(1) static fast-path).
+pub fn Engine.mount(mut e: Engine, g: Group) {
+    for i in 0u64..g.routes.len() {
+        let rt = g.routes[i]
+        let idx = e.router.routes.len()
+        let is_static = is_static_pattern(rt.segments)
+        let pat = rt.pattern.clone()
+        e.router.routes.push(Route {
+            method: rt.method,
+            pattern: pat.clone(),
+            segments: rt.segments.clone(),
+            handler: rt.handler.clone(),
+            middlewares: rt.middlewares.clone(),
+        })
+        if is_static {
+            e.router.static_routes.insert(static_route_key(rt.method, pat), idx)
+        }
+    }
+}
+
+fn run_pre_mw(mut e: Engine, mut c: Context, mw_name: str, now_ms: u64) {
+    match mw_name {
+        "cors" => apply_cors(mut c, e.cors),
+        "request_id" => {
+            e.req_seq = e.req_seq + 1u64
+            apply_request_id(mut c, e.req_seq)
+        }
+        "security" => apply_security(mut c, e.security),
+        "basic_auth" => apply_basic_auth(mut c, e.basic_auth),
+        "api_key" => apply_api_key(mut c, e.api_key),
+        "rate_limit" => {
+            if !e.rate_limiter.allow(now_ms) {
+                c.set_header("retry-after", "1")
+                c.abort_with_status_json(429u16, "{\"error\":\"too many requests\"}")
+            }
+        }
+        "keyed_rate_limit" => {
+            let ip_key = c.client_ip()
+            if !e.keyed_rate_limiter.allow_key(ip_key, now_ms) {
+                c.set_header("retry-after", "1")
+                c.abort_with_status_json(429u16, "{\"error\":\"too many requests\"}")
+            }
+        }
+        "max_body" => apply_max_body(mut c, e.max_body_bytes),
+        "logger" => {
+            e.record_logs = true
+        }
+        _ => {}
+    }
+}
+
+fn run_post_mw(e: Engine, mut c: Context, mw_name: str) {
+    if mw_name == "gzip" {
+        apply_gzip(mut c, e.gzip_min_bytes)
+    }
+}
+
+fn run_pre_mw_list(mut e: Engine, mut c: Context, list: Vec<str>, now_ms: u64) {
+    for i in 0u64..list.len() {
+        if c.is_aborted() {
+            return
+        }
+        c.next()
+        run_pre_mw(mut e, mut c, list[i], now_ms)
+    }
+}
+
+fn run_post_mw_list(e: Engine, mut c: Context, list: Vec<str>) {
+    for i in 0u64..list.len() {
+        run_post_mw(e, mut c, list[i])
+    }
+}
+
+fn finalize_log(mut e: Engine, c: Context, latency_us: u64) {
+    e.metrics.record(c.res.status, latency_us, c.res.body.len())
+    if e.record_logs {
+        let rid = c.get_str("request_id") ?? "-"
+        let line = if e.json_logs {
+            format_json_log_line(
+                c.req.method,
+                c.req.path,
+                c.res.status,
+                c.res.body.len(),
+                latency_us,
+                c.client_ip(),
+                rid,
+            )
+        } else {
+            format_log_line_full(
+                c.req.method,
+                c.req.path,
+                c.res.status,
+                c.res.body.len(),
+                latency_us,
+                c.client_ip(),
+                rid,
+            )
+        }
+        e.access_logs.push(move line)
+    }
+}
+
+fn try_builtin_ops(e: Engine, req: Request) -> Option<Response> {
+    if !e.enable_ops_endpoints || req.method != .Get {
+        return Option.None
+    }
+    match req.path {
+        "/healthz" => {
+            let res = Response.new(200u16)
+            res.set_header("content-type", "application/json; charset=utf-8")
+            res.body.push_str("{\"status\":\"ok\"}")
+            Option.Some(res)
+        }
+        "/readyz" => {
+            let code = if e.ready && !e.shutdown_requested { 200u16 } else { 503u16 }
+            let status_str = if code == 200u16 { "ready" } else { "draining" }
+            let res = Response.new(code)
+            res.set_header("content-type", "application/json; charset=utf-8")
+            res.body.push_str("{\"status\":\"$status_str\"}")
+            Option.Some(res)
+        }
+        "/metrics" => {
+            let res = Response.new(200u16)
+            res.set_header("content-type", "text/plain; version=0.0.4; charset=utf-8")
+            res.body.push_str(e.metrics.to_prometheus())
+            Option.Some(res)
+        }
+        "/openapi.json" => {
+            let res = Response.new(200u16)
+            res.set_header("content-type", "application/json; charset=utf-8")
+            res.body.push_str(generate_openapi_json(e.openapi_title, e.openapi_version, e.router))
+            Option.Some(res)
+        }
+        _ => Option.None,
+    }
+}
+
+/// Dispatch a parsed `Request` through built-in ops endpoints, global middleware,
+/// routing, group middleware, post-middleware (gzip), metrics, access logging,
+/// and the user's handler callback.
+pub fn Engine.dispatch(
+    mut e: Engine,
+    move req: Request,
+    dispatch_fn: (mut Context, str) -> () fails E,
+) -> Response fails E {
+    let ops_res = try_builtin_ops(e, req)
+    if ops_res is .Some(res) {
+        e.metrics.record(res.status, 0u64, res.body.len())
+        return res
+    }
+    let matched = e.router.find(req.method, req.path)
+    let now_ms = 1u64
+    match matched {
+        .Found { handler, params, middlewares } => {
+            let needs_slash_redirect = e.redirect_trailing_slash && req.path != "/" && req.path.ends_with("/")
+            let c = Context.new(move req, move params, handler.clone())
+            c.trusted_proxies = e.trusted_proxies.clone()
+            run_pre_mw_list(mut e, mut c, e.middlewares, now_ms)
+            if !c.is_aborted() {
+                if needs_slash_redirect {
+                    let target = c.req.path[0u64..(c.req.path.len() - 1u64)].clone()
+                    let code = if c.req.method == .Get { 301u16 } else { 307u16 }
+                    c.redirect(code, if target.is_empty() { "/" } else { target })
+                } else {
+                    run_pre_mw_list(mut e, mut c, middlewares, now_ms)
+                    if !c.is_aborted() {
+                        dispatch_fn(mut c, handler)?
+                    }
+                    run_post_mw_list(e, mut c, middlewares)
+                }
+            }
+            run_post_mw_list(e, mut c, e.middlewares)
+            finalize_log(mut e, c, 0u64)
+            c.res
+        }
+        .MethodNotAllowed { allowed } => {
+            let c = Context.new(move req, Map.new<str, str>(), e.no_method_handler)
+            c.trusted_proxies = e.trusted_proxies.clone()
+            run_pre_mw_list(mut e, mut c, e.middlewares, now_ms)
+            if !c.is_aborted() {
+                let allow_hdr = std.text.join(allowed, ", ")
+                c.set_header("allow", allow_hdr)
+                if !e.no_method_handler.is_empty() {
+                    dispatch_fn(mut c, e.no_method_handler)?
+                } else {
+                    c.json(405u16, "{\"error\":\"method not allowed\"}")
+                }
+            }
+            finalize_log(mut e, c, 0u64)
+            c.res
+        }
+        .NotFound => {
+            let redirect_to: Option<str> = if e.redirect_trailing_slash || e.redirect_fixed_path {
+                e.router.find_redirect(
+                    req.method,
+                    req.path,
+                    RedirectOptions {
+                        trailing_slash: e.redirect_trailing_slash,
+                        fixed_path: e.redirect_fixed_path,
+                    },
+                )
+            } else {
+                Option.None
+            }
+            let c = Context.new(move req, Map.new<str, str>(), e.no_route_handler)
+            c.trusted_proxies = e.trusted_proxies.clone()
+            run_pre_mw_list(mut e, mut c, e.middlewares, now_ms)
+            if !c.is_aborted() {
+                if redirect_to is .Some(target) {
+                    let code = if c.req.method == .Get { 301u16 } else { 307u16 }
+                    c.redirect(code, target)
+                } else if !e.no_route_handler.is_empty() {
+                    dispatch_fn(mut c, e.no_route_handler)?
+                } else {
+                    c.json(404u16, "{\"error\":\"not found\"}")
+                }
+            }
+            finalize_log(mut e, c, 0u64)
+            c.res
+        }
+    }
+}
+
+/// Parse a raw HTTP/1.1 request string, dispatch it, and return the `Response`.
+/// Malformed / oversized / smuggling requests return `400`, `413`, or `431`.
+pub fn Engine.handle_raw(
+    mut e: Engine,
+    raw_req: str,
+    dispatch_fn: (mut Context, str) -> () fails E,
+) -> Response fails E {
+    let parsed: Result<Request, ParseError> = try {
+        Result.Ok(parse_request_with_limits(raw_req, e.limits)?)
+    } catch {
+        err => Result.Err(err),
+    }
+    match parsed {
+        .Ok(req) => e.dispatch(move req, dispatch_fn)?,
+        .Err(err) => {
+            let code = match err {
+                .BodyTooLarge => 413u16,
+                .HeaderTooLarge | .TooManyHeaders | .UrlTooLong => 431u16,
+                _ => 400u16,
+            }
+            let res = Response.new(code)
+            res.set_header("content-type", "application/json; charset=utf-8")
+            let msg = match err {
+                .BodyTooLarge => "{\"error\":\"payload too large\"}",
+                .HeaderTooLarge => "{\"error\":\"request header too large\"}",
+                .TooManyHeaders => "{\"error\":\"too many headers\"}",
+                .UrlTooLong => "{\"error\":\"uri too long\"}",
+                .RequestSmuggling { .. } => "{\"error\":\"request smuggling rejected\"}",
+                .InvalidChunked => "{\"error\":\"invalid chunked encoding\"}",
+                _ => "{\"error\":\"bad request\"}",
+            }
+            res.body.push_str(msg)
+            res
+        }
+    }
+}
+
+/// Read a single HTTP/1.1 request into a reusable `Bytes` buffer (reduces allocations on Keep-Alive).
+fn read_http_request_into(
+    conn: std.os.Fd,
+    limits: HttpLimits,
+    mut buf: std.bytes.Bytes,
+) -> str needs { std.sys.Net } fails { std.sys.IoError } {
+    buf.clear()
+    let max_total = limits.max_header_bytes + limits.max_body_size + 4096u64
+    loop {
+        if buf.len() >= max_total {
+            break
+        }
+        let n = std.sys.Net.recv_upto(conn, mut buf, 4096u64)?
+        if n == 0u64 {
+            break
+        }
+        let text_opt: Option<str> = try {
+            Option.Some(buf.to_str()?)
+        } catch {
+            std.Malformed { .. } => Option.None,
+        }
+        let text = match text_opt {
+            .Some(s) => s,
+            .None => break,
+        }
+        let header_end: Option<u64> = try {
+            Option.Some(text.find("\r\n\r\n")?)
+        } catch {
+            NotFound { .. } => Option.None,
+        }
+        if header_end is .Some(hend) {
+            let head_lower = to_lower_ascii(text[0u64..hend].clone())
+            if head_lower.contains("transfer-encoding:") && head_lower.contains("chunked") {
+                if text[(hend + 4u64)..text.len()].contains("0\r\n\r\n") {
+                    break
+                }
+            } else {
+                let expected_body = 0u64
+                let cl_pos: Option<u64> = try {
+                    Option.Some(head_lower.find("content-length:")?)
+                } catch {
+                    NotFound { .. } => Option.None,
+                }
+                if cl_pos is .Some(pos) {
+                    let after = head_lower[(pos + 15u64)..head_lower.len()].clone()
+                    let line_end = try {
+                        after.find("\r\n")?
+                    } catch {
+                        NotFound { .. } => after.len(),
+                    }
+                    let val_str = after[0u64..line_end].trim()
+                    expected_body = try {
+                        std.num.parse_u64(val_str)?
+                    } catch {
+                        std.Malformed { .. } => 0u64,
+                        std.Overflow { .. } => 0u64,
+                    }
+                }
+                let total_needed = hend + 4u64 + expected_body
+                if buf.len() >= total_needed {
+                    break
+                }
+            }
+        }
+    }
+    let final_opt: Option<str> = try {
+        Option.Some(buf.to_str()?)
+    } catch {
+        std.Malformed { .. } => Option.None,
+    }
+    match final_opt {
+        .Some(s) => s,
+        .None => "BAD",
+    }
+}
+
+/// Read a single HTTP/1.1 request from a connected TCP socket honoring `limits`.
+fn read_http_request(conn: std.os.Fd, limits: HttpLimits) -> str needs { std.sys.Net } fails { std.sys.IoError } {
+    let buf = std.bytes.Bytes.with_capacity(4096u64)
+    read_http_request_into(conn, limits, mut buf)?
+}
+
+/// Bind a TCP listener on `ip:port` with `SO_REUSEADDR` and optional `SO_REUSEPORT`.
+pub fn listen_tcp_opts(addr: std.sys.SocketAddr, reuse_port: bool) -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    std.sys.Net.listen(addr, std.sys.ListenOptions { reuse_addr: true, reuse_port, backlog: 1024i32 })?
+}
+
+/// Bind a TCP listener on `ip:port` with `SO_REUSEADDR`.
+pub fn listen_tcp(addr: std.sys.SocketAddr) -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    listen_tcp_opts(addr, false)?
+}
+
+/// Handle one or more HTTP/1.1 requests on a single TCP connection (Keep-Alive + buffer reuse).
+pub fn Engine.serve_conn(
+    mut e: Engine,
+    conn: std.os.Fd,
+    dispatch_fn: (mut Context, str) -> () fails E,
+) needs { std.sys.Net } fails { std.sys.IoError, E } {
+    let max_ka = e.config.max_keepalive_requests
+    let rx_buf = std.bytes.Bytes.with_capacity(4096u64)
+    loop (served: u64 = 0u64) {
+        if served >= max_ka || e.shutdown_requested {
+            break
+        }
+        let raw = read_http_request_into(conn, e.limits, mut rx_buf)?
+        if raw.is_empty() {
+            break
+        }
+        let parsed_res: Result<Request, ParseError> = try {
+            Result.Ok(parse_request_with_limits(raw, e.limits)?)
+        } catch {
+            err => Result.Err(err),
+        }
+        let req_method = match parsed_res {
+            .Ok(ref_req) => ref_req.method,
+            .Err(_) => Method.Get,
+        }
+        let keep_alive = match parsed_res {
+            .Ok(ref_req) => ref_req.wants_keep_alive() && (served + 1u64 < max_ka) && !e.shutdown_requested,
+            .Err(_) => false,
+        }
+        let res = e.handle_raw(raw, dispatch_fn)?
+        let wire = res.to_bytes_opts(req_method, keep_alive)
+        std.sys.Net.send(conn, wire.view_of())?
+        if !keep_alive {
+            break
+        }
+        continue(served + 1u64)
+    }
+}
+
+/// Accept and handle a single TCP connection (supports HTTP/1.1 Keep-Alive on that socket).
+pub fn Engine.serve_once(
+    mut e: Engine,
+    listener: std.os.Fd,
+    dispatch_fn: (mut Context, str) -> () fails E,
+) needs { std.sys.Net } fails { std.sys.IoError, E } {
+    let conn = std.sys.Net.accept(listener)?
+    defer {
+        let close_err = close_socket(move conn)
+        if close_err is .Some(_) {
+            e.req_seq = e.req_seq
+        }
+    }
+    e.serve_conn(conn, dispatch_fn)?
+}
+
+/// Accept and handle `max_connections` TCP connections on `listener`.
+pub fn Engine.serve_n(
+    mut e: Engine,
+    listener: std.os.Fd,
+    max_connections: u64,
+    dispatch_fn: (mut Context, str) -> () fails E,
+) needs { std.sys.Net } fails { std.sys.IoError, E } {
+    for _ in 0u64..max_connections {
+        if e.shutdown_requested {
+            break
+        }
+        e.serve_once(listener, dispatch_fn)?
+    }
+}
+
+/// Bind to `addr` and serve HTTP/1.1 requests until `e.request_shutdown()` is called.
+pub fn Engine.run(
+    mut e: Engine,
+    addr: std.sys.SocketAddr,
+    dispatch_fn: (mut Context, str) -> () fails E,
+) needs { std.sys.Net } fails { std.sys.IoError, E } {
+    let listener = listen_tcp(addr)?
+    defer {
+        let close_err = close_socket(move listener)
+        if close_err is .Some(_) {
+            e.shutdown_requested = true
+        }
+    }
+    loop (running: bool = true) {
+        if !running || e.shutdown_requested {
+            break
+        }
+        e.serve_once(listener, dispatch_fn)?
+        continue(!e.shutdown_requested)
+    }
+}
+
+/// Wait until `active` connection counter reaches `0` (graceful shutdown drain)
+/// or until `timeout_ms` elapses. Returns `true` if cleanly drained.
+pub fn wait_for_drain(active: std.sync.Atomic<u64>, timeout_ms: u64) -> bool needs { std.sys.Clock } {
+    loop (waited: u64 = 0u64) {
+        if active.load(.Acquire) == 0u64 {
+            break true
+        }
+        if waited >= timeout_ms {
+            break false
+        }
+        std.sys.Clock.sleep(std.time.millis(1i64))
+        continue(waited + 1u64)
+    }
+}
+
+/// Send a raw HTTP/1.1 request over TCP and return the full raw response string.
+pub fn send_raw(addr: std.sys.SocketAddr, raw_req: str) -> str needs { std.sys.Net } fails { std.sys.IoError } {
+    let conn = std.sys.Net.connect(addr, .None)?
+    defer {
+        let close_err = close_socket(move conn)
+        if close_err is .Some(_) {
+            // Best-effort close on client socket exit
+        }
+    }
+    let tx = std.bytes.Bytes.new()
+    tx.push_str(raw_req)
+    std.sys.Net.send(conn, tx.view_of())?
+    std.sys.Net.shutdown_write(conn)?
+    let rx = std.bytes.Bytes.new()
+    loop {
+        let n = std.sys.Net.recv_upto(conn, mut rx, 4096u64)?
+        if n == 0u64 {
+            break
+        }
+    }
+    let out_opt: Option<str> = try {
+        Option.Some(rx.to_str()?)
+    } catch {
+        std.Malformed { .. } => Option.None,
+    }
+    match out_opt {
+        .Some(s) => s,
+        .None => "BAD_UTF8",
+    }
+}

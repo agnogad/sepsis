@@ -1,0 +1,389 @@
+namespace sepsis
+
+/// Configuration for the built-in CORS middleware.
+pub struct CorsConfig {
+    pub allow_origin: str,
+    pub allow_methods: str,
+    pub allow_headers: str,
+    pub expose_headers: str,
+    pub allow_credentials: bool,
+    pub max_age: str,
+}
+
+pub fn CorsConfig.default() -> CorsConfig {
+    CorsConfig {
+        allow_origin: "*",
+        allow_methods: "GET, POST, PUT, DELETE, PATCH, HEAD, OPTIONS",
+        allow_headers: "Content-Type, Authorization, X-Request-Id",
+        expose_headers: "X-Request-Id",
+        allow_credentials: false,
+        max_age: "86400",
+    }
+}
+
+/// Apply CORS response headers; aborts OPTIONS preflight requests with `204`.
+pub fn apply_cors(mut c: Context, cfg: CorsConfig) {
+    c.set_header("access-control-allow-origin", cfg.allow_origin)
+    c.set_header("access-control-allow-methods", cfg.allow_methods)
+    c.set_header("access-control-allow-headers", cfg.allow_headers)
+    if !cfg.expose_headers.is_empty() {
+        c.set_header("access-control-expose-headers", cfg.expose_headers)
+    }
+    if cfg.allow_credentials {
+        c.set_header("access-control-allow-credentials", "true")
+    }
+    c.set_header("access-control-max-age", cfg.max_age)
+    if c.req.method == .Options {
+        c.no_content()
+        c.abort()
+    }
+}
+
+/// Configuration for the built-in security headers middleware.
+pub struct SecurityConfig {
+    pub hsts_max_age: u64,
+    pub csp: str,
+    pub content_type_options: str,
+    pub frame_options: str,
+    pub referrer_policy: str,
+}
+
+pub fn SecurityConfig.default() -> SecurityConfig {
+    SecurityConfig {
+        hsts_max_age: 31536000u64,
+        csp: "default-src 'self'",
+        content_type_options: "nosniff",
+        frame_options: "DENY",
+        referrer_policy: "strict-origin-when-cross-origin",
+    }
+}
+
+/// Apply baseline security headers (HSTS, CSP, nosniff, frame deny, referrer policy).
+pub fn apply_security(mut c: Context, cfg: SecurityConfig) {
+    if cfg.hsts_max_age > 0u64 {
+        c.set_header("strict-transport-security", "max-age=${cfg.hsts_max_age}; includeSubDomains")
+    }
+    if !cfg.csp.is_empty() {
+        c.set_header("content-security-policy", cfg.csp)
+    }
+    if !cfg.content_type_options.is_empty() {
+        c.set_header("x-content-type-options", cfg.content_type_options)
+    }
+    if !cfg.frame_options.is_empty() {
+        c.set_header("x-frame-options", cfg.frame_options)
+    }
+    if !cfg.referrer_policy.is_empty() {
+        c.set_header("referrer-policy", cfg.referrer_policy)
+    }
+}
+
+/// Backward-compatible default security header helper.
+pub fn apply_security_headers(mut c: Context) {
+    apply_security(mut c, SecurityConfig.default())
+}
+
+/// Credentials configuration for HTTP Basic Auth middleware.
+pub struct BasicAuthConfig {
+    pub realm: str,
+    pub accounts: Map<str, str>,
+}
+
+pub fn BasicAuthConfig.new(realm: str) -> BasicAuthConfig {
+    BasicAuthConfig {
+        realm: realm.clone(),
+        accounts: Map.new<str, str>(),
+    }
+}
+
+pub fn BasicAuthConfig.add_account(mut cfg: BasicAuthConfig, user: str, pass: str) {
+    cfg.accounts.insert(user.clone(), pass.clone())
+}
+
+/// Constant-time string comparison to avoid timing leaks on credentials.
+pub fn constant_time_eq(a: str, b: str) -> bool {
+    let diff = a.len() ^ b.len()
+    let max_len = if a.len() > b.len() { a.len() } else { b.len() }
+    for i in 0u64..max_len {
+        let ba = if i < a.len() { a.byte(i).to_u64() } else { 0u64 }
+        let bb = if i < b.len() { b.byte(i).to_u64() } else { 0u64 }
+        diff = diff | (ba ^ bb)
+    }
+    diff == 0u64
+}
+
+/// Verify `Authorization: Basic <base64(user:pass)>` header.
+/// On success sets `c.set("auth_user", user)`; on failure aborts with `401`.
+pub fn apply_basic_auth(mut c: Context, cfg: BasicAuthConfig) {
+    let auth = c.header("authorization")
+    if !auth.starts_with("Basic ") {
+        c.set_header("www-authenticate", "Basic realm=\"${cfg.realm}\"")
+        c.abort_with_status_json(401u16, "{\"error\":\"unauthorized\"}")
+        return
+    }
+    let token = auth[6u64..auth.len()].trim()
+    let decoded_bytes: Option<Vec<u8>> = try {
+        Option.Some(std.enc.base64_decode_vec(std.bytes.of_str(token).view_of(), .Standard)?)
+    } catch {
+        std.Malformed { .. } => Option.None,
+    }
+    let creds_opt: Option<str> = match decoded_bytes {
+        .Some(bs) => try {
+            Option.Some(std.text.from_utf8(bs)?)
+        } catch {
+            std.Malformed { .. } => Option.None,
+        },
+        .None => Option.None,
+    }
+    let creds = creds_opt ?? "invalid"
+    let colon: Option<u64> = try {
+        Option.Some(creds.find(":")?)
+    } catch {
+        NotFound { .. } => Option.None,
+    }
+    if colon is .Some(idx) {
+        let user = creds[0u64..idx].clone()
+        let pass = creds[(idx + 1u64)..creds.len()].clone()
+        if cfg.accounts.get_view(user) is .Some(expected) {
+            if constant_time_eq(pass, expected) {
+                c.set("auth_user", user)
+                return
+            }
+        }
+    }
+    c.set_header("www-authenticate", "Basic realm=\"${cfg.realm}\"")
+    c.abort_with_status_json(401u16, "{\"error\":\"unauthorized\"}")
+}
+
+/// In-memory token-bucket rate limiter.
+@derive(Copy)
+pub struct RateLimiter {
+    pub capacity: u64,
+    pub tokens: u64,
+    pub refill_per_sec: u64,
+    pub last_refill_ms: u64,
+}
+
+pub fn RateLimiter.new(capacity: u64, refill_per_sec: u64) -> RateLimiter {
+    RateLimiter {
+        capacity,
+        tokens: capacity,
+        refill_per_sec,
+        last_refill_ms: 0u64,
+    }
+}
+
+/// Refill tokens based on `now_ms` and consume 1 token if available.
+pub fn RateLimiter.allow(mut rl: RateLimiter, now_ms: u64) -> bool {
+    if rl.last_refill_ms == 0u64 {
+        rl.last_refill_ms = now_ms
+    } else if now_ms > rl.last_refill_ms {
+        let elapsed_ms = now_ms - rl.last_refill_ms
+        let added = (elapsed_ms * rl.refill_per_sec) / 1000u64
+        if added > 0u64 {
+            let next = rl.tokens + added
+            rl.tokens = if next > rl.capacity { rl.capacity } else { next }
+            rl.last_refill_ms = now_ms
+        }
+    }
+    if rl.tokens > 0u64 {
+        rl.tokens = rl.tokens - 1u64
+        return true
+    }
+    false
+}
+
+/// Per-client-IP / key token-bucket rate limiter with TTL expiration and bounded memory eviction.
+pub struct KeyedRateLimiter {
+    pub capacity: u64,
+    pub refill_per_sec: u64,
+    pub idle_ttl_ms: u64,
+    pub max_entries: u64,
+    pub buckets: Map<str, RateLimiter>,
+}
+
+pub fn KeyedRateLimiter.new(
+    capacity: u64,
+    refill_per_sec: u64,
+    idle_ttl_ms: u64,
+    max_entries: u64,
+) -> KeyedRateLimiter {
+    KeyedRateLimiter {
+        capacity,
+        refill_per_sec,
+        idle_ttl_ms,
+        max_entries,
+        buckets: Map.new<str, RateLimiter>(),
+    }
+}
+
+/// Remove buckets that have been idle longer than `idle_ttl_ms`.
+pub fn KeyedRateLimiter.evict_expired(mut krl: KeyedRateLimiter, now_ms: u64) -> u64 {
+    let keys_to_drop: Vec<str> = []
+    let all_keys = krl.buckets.keys_view()
+    for i in 0u64..all_keys.len() {
+        let k = all_keys[i]
+        if krl.buckets.get_view(k) is .Some(b) {
+            if b.last_refill_ms > 0u64 && now_ms > b.last_refill_ms && (now_ms - b.last_refill_ms) >= krl.idle_ttl_ms {
+                keys_to_drop.push(k.clone())
+            }
+        }
+    }
+    let dropped = keys_to_drop.len()
+    for k in keys_to_drop {
+        let _ = krl.buckets.remove(k)
+    }
+    dropped
+}
+
+/// Check and consume one token for `key` (typically client IP).
+/// Evicts expired entries when the map reaches `max_entries`, and evicts the oldest
+/// entry if still at capacity so memory remains strictly bounded.
+pub fn KeyedRateLimiter.allow_key(mut krl: KeyedRateLimiter, key: str, now_ms: u64) -> bool {
+    if krl.buckets.get_view(key) is .Some(existing) {
+        let bucket = RateLimiter {
+            capacity: existing.capacity,
+            tokens: existing.tokens,
+            refill_per_sec: existing.refill_per_sec,
+            last_refill_ms: existing.last_refill_ms,
+        }
+        let ok = bucket.allow(now_ms)
+        krl.buckets.insert(key.clone(), bucket)
+        return ok
+    }
+
+    if krl.max_entries > 0u64 && krl.buckets.len() >= krl.max_entries {
+        let _ = krl.evict_expired(now_ms)
+        if krl.buckets.len() >= krl.max_entries {
+            // Evict oldest bucket (minimum last_refill_ms)
+            let oldest_key = ""
+            let oldest_ts = 0xffffffffffffffffu64
+            let all_keys = krl.buckets.keys_view()
+            for i in 0u64..all_keys.len() {
+                let k = all_keys[i]
+                if krl.buckets.get_view(k) is .Some(b) {
+                    if b.last_refill_ms < oldest_ts {
+                        oldest_ts = b.last_refill_ms
+                        oldest_key = k.clone()
+                    }
+                }
+            }
+            if !oldest_key.is_empty() {
+                let _ = krl.buckets.remove(oldest_key)
+            }
+        }
+    }
+
+    let fresh = RateLimiter.new(krl.capacity, krl.refill_per_sec)
+    let ok = fresh.allow(now_ms)
+    krl.buckets.insert(key.clone(), fresh)
+    ok
+}
+
+/// API Key / Bearer token authentication configuration.
+pub struct ApiKeyConfig {
+    pub header_name: str,
+    pub keys: Vec<str>,
+}
+
+pub fn ApiKeyConfig.new(header_name: str) -> ApiKeyConfig {
+    ApiKeyConfig {
+        header_name: to_lower_ascii(header_name),
+        keys: [],
+    }
+}
+
+pub fn ApiKeyConfig.add_key(mut cfg: ApiKeyConfig, token: str) {
+    cfg.keys.push(token.clone())
+}
+
+/// Verify an API key (`X-API-Key: ...`) or Bearer token (`Authorization: Bearer ...`)
+/// using constant-time comparison. Sets `auth_type` on success; aborts with `401` on failure.
+pub fn apply_api_key(mut c: Context, cfg: ApiKeyConfig) {
+    let presented = c.header(cfg.header_name)
+    let auth_type = "api_key"
+    if presented.is_empty() {
+        let auth = c.header("authorization")
+        if auth.starts_with("Bearer ") {
+            presented = auth[7u64..auth.len()].trim()
+            auth_type = "bearer"
+        }
+    }
+    if presented.is_empty() {
+        c.set_header("www-authenticate", "Bearer realm=\"sepsis\"")
+        c.abort_with_status_json(401u16, "{\"error\":\"missing api key or bearer token\"}")
+        return
+    }
+    for i in 0u64..cfg.keys.len() {
+        if constant_time_eq(presented, cfg.keys[i]) {
+            c.set("auth_type", auth_type)
+            return
+        }
+    }
+    c.set_header("www-authenticate", "Bearer realm=\"sepsis\"")
+    c.abort_with_status_json(401u16, "{\"error\":\"invalid api key or bearer token\"}")
+}
+
+/// Enforce max request body size middleware (`413 Payload Too Large`).
+pub fn apply_max_body(mut c: Context, max_bytes: u64) {
+    if c.req.body.len() > max_bytes {
+        c.abort_with_status_json(413u16, "{\"error\":\"payload too large\"}")
+    }
+}
+
+/// Apply RFC 1952 gzip compression when client accepts gzip and body >= `min_bytes`.
+pub fn apply_gzip(mut c: Context, min_bytes: u64) {
+    let ae = to_lower_ascii(c.header("accept-encoding"))
+    if !ae.contains("gzip") {
+        return
+    }
+    if c.res.body.len() < min_bytes {
+        return
+    }
+    if c.res.get_header("content-encoding") is .Some(_) {
+        return
+    }
+    let compressed = std.compress.gzip.compress(c.res.body.view_of())
+    if compressed.len() < c.res.body.len() {
+        c.res.body.clear()
+        c.res.body.push_bytes(compressed.view_of())
+        c.res.set_header("content-encoding", "gzip")
+        c.res.add_header("vary", "Accept-Encoding")
+    }
+}
+
+/// Convert an unhandled handler error message into a 500 JSON response (Gin Recovery).
+pub fn apply_recovery(mut c: Context, error_msg: str) {
+    c.error_message = error_msg.clone()
+    c.json(500u16, "{\"error\":\"internal server error\"}")
+    c.aborted = true
+}
+
+/// Attach a monotonically increasing `X-Request-Id` header if absent.
+pub fn apply_request_id(mut c: Context, seq: u64) {
+    let existing = c.header("x-request-id")
+    let rid = if !existing.is_empty() {
+        existing
+    } else {
+        "sep-${seq}"
+    }
+    c.set("request_id", rid)
+    c.set_header("x-request-id", rid)
+}
+
+/// Format a compact Gin-style access log line.
+pub fn format_log_line(method: Method, path: str, status: u16, body_bytes: u64) -> str {
+    "[sepsis] ${status} | ${body_bytes}B | ${method.as_str()} ${path}"
+}
+
+/// Format a rich Gin-style access log line including latency, client IP, and request ID.
+pub fn format_log_line_full(
+    method: Method,
+    path: str,
+    status: u16,
+    body_bytes: u64,
+    latency_us: u64,
+    client_ip: str,
+    request_id: str,
+) -> str {
+    "[sepsis] ${status} | ${latency_us}us | ${body_bytes}B | ${client_ip} | ${request_id} | ${method.as_str()} ${path}"
+}

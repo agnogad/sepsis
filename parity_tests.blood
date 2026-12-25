@@ -1,0 +1,384 @@
+namespace sepsis
+
+test "chunked encode and decode round-trip" {
+    let payload = "hello sepsis chunked world!"
+    let encoded = encode_chunked(std.bytes.of_str(payload).view_of(), 5u64)
+    let enc_str = encoded.to_str()?
+    assert enc_str.starts_with("5\r\nhello\r\n")
+    assert enc_str.ends_with("0\r\n\r\n")
+    let decoded = decode_chunked(enc_str, 1024u64)?
+    assert decoded == payload
+
+    let bad: Result<str, ParseError> = try {
+        Result.Ok(decode_chunked("Z\r\nbad\r\n0\r\n\r\n", 1024u64)?)
+    } catch {
+        err => Result.Err(err),
+    }
+    assert bad is .Err(.InvalidChunked)
+}
+
+test "HEAD omits body while keeping content-length" {
+    let res = Response.new(200u16)
+    res.set_header("content-type", "text/plain")
+    res.body.push_str("hello world")
+    let wire = res.to_bytes_opts(.Head, true).to_str()?
+    assert wire.contains("content-length: 11")
+    assert wire.contains("connection: keep-alive")
+    assert !wire.ends_with("hello world")
+}
+
+test "request smuggling, limits and CRLF injection protection" {
+    let app = new()
+    app.post("/upload", "upload")
+    let limits = HttpLimits {
+        max_body_size: 16u64,
+        max_headers: 4u64,
+        max_header_bytes: 256u64,
+        max_url_len: 64u64,
+    }
+    app.set_limits(limits)
+
+    // Both Transfer-Encoding and Content-Length -> 400 smuggling
+    let smuggle = "POST /upload HTTP/1.1\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\nhello"
+    let r1 = app.handle_raw(smuggle) { mut c, _ => c.string(200u16, "ok") }
+    assert r1.status == 400u16
+
+    // Conflicting Content-Length -> 400 smuggling
+    let dup_cl = "POST /upload HTTP/1.1\r\nContent-Length: 5\r\nContent-Length: 10\r\n\r\nhello"
+    let r2 = app.handle_raw(dup_cl) { mut c, _ => c.string(200u16, "ok") }
+    assert r2.status == 400u16
+
+    // Oversized body -> 413
+    let big = "POST /upload HTTP/1.1\r\nContent-Length: 20\r\n\r\n01234567890123456789"
+    let r3 = app.handle_raw(big) { mut c, _ => c.string(200u16, "ok") }
+    assert r3.status == 413u16
+
+    // Too many headers -> 431
+    let many_h = "GET /upload HTTP/1.1\r\nA: 1\r\nB: 2\r\nC: 3\r\nD: 4\r\nE: 5\r\n\r\n"
+    let r4 = app.handle_raw(many_h) { mut c, _ => c.string(200u16, "ok") }
+    assert r4.status == 431u16
+
+    // CRLF stripped in response headers
+    let resp = Response.new(200u16)
+    resp.set_header("x-test", "ok\r\nInjected: evil")
+    let hv = resp.get_header("x-test") ?? ""
+    assert !has_crlf(hv)
+    assert hv == "okInjected: evil"
+}
+
+test "router conflict detection, nested groups, redirects and custom 404/405" {
+    let r = Router.new()
+    r.try_add(.Get, "/users/:id", "get_user", [])?
+
+    let dup: Result<(), RouteError> = try {
+        r.try_add(.Get, "/users/:id", "dup", [])?
+        Result.Ok(())
+    } catch {
+        err => Result.Err(err),
+    }
+    assert dup is .Err(.DuplicateRoute { .. })
+
+    let conflict: Result<(), RouteError> = try {
+        r.try_add(.Get, "/users/:uid", "conflict", [])?
+        Result.Ok(())
+    } catch {
+        err => Result.Err(err),
+    }
+    assert conflict is .Err(.ConflictingParam { .. })
+
+    let bad_wc: Result<(), RouteError> = try {
+        r.try_add(.Get, "/files/*path/extra", "bad", [])?
+        Result.Ok(())
+    } catch {
+        err => Result.Err(err),
+    }
+    assert bad_wc is .Err(.InvalidWildcard { .. })
+
+    // Nested groups + middleware inheritance + redirects + custom NoRoute/NoMethod
+    let app = new()
+    app.redirect_trailing_slash = true
+    app.redirect_fixed_path = true
+    app.no_route("custom_404")
+    app.no_method("custom_405")
+
+    let api = group("/api")
+    api.use_mw("security")
+    let v2 = api.subgroup("/v2")
+    v2.get("/items", "items")
+    api.mount(v2)
+    app.mount(api)
+
+    let ok_res = app.handle_raw("GET /api/v2/items HTTP/1.1\r\n\r\n") { mut c, h =>
+        c.string(200u16, h)
+    }
+    assert ok_res.status == 200u16
+    assert ok_res.get_header("x-frame-options") == Option.Some("DENY")
+
+    let ts = app.handle_raw("GET /api/v2/items/ HTTP/1.1\r\n\r\n") { mut c, _ =>
+        c.string(200u16, "x")
+    }
+    assert ts.status == 301u16
+    assert ts.get_header("location") == Option.Some("/api/v2/items")
+
+    let fp = app.handle_raw("GET /api/v1/../v2/items HTTP/1.1\r\n\r\n") { mut c, _ =>
+        c.string(200u16, "x")
+    }
+    assert fp.status == 301u16
+    assert fp.get_header("location") == Option.Some("/api/v2/items")
+
+    let c404 = app.handle_raw("GET /nope HTTP/1.1\r\n\r\n") { mut c, h =>
+        c.string(404u16, "nf:$h")
+    }
+    assert c404.status == 404u16
+    assert c404.body.to_str()? == "nf:custom_404"
+
+    let c405 = app.handle_raw("DELETE /api/v2/items HTTP/1.1\r\n\r\n") { mut c, h =>
+        c.string(405u16, "nm:$h")
+    }
+    assert c405.status == 405u16
+    assert c405.get_header("allow") == Option.Some("GET")
+    assert c405.body.to_str()? == "nm:custom_405"
+}
+
+test "cookies, query_array, form, multipart, validators, negotiate, sse and client_ip" {
+    let app = new()
+    let proxies: Vec<str> = ["10.0.0.1"]
+    app.set_trusted_proxies(proxies)
+    app.get("/multi", "multi")
+    app.post("/form", "form")
+    app.post("/upload", "upload")
+    app.get("/events", "events")
+
+    let raw_multi = "GET /multi?tag=a&tag=b HTTP/1.1\r\nCookie: sid=xyz; theme=dark\r\nAccept: text/html;q=0.5, application/json;q=0.9\r\nX-Forwarded-For: 203.0.113.5, 10.0.0.1\r\n\r\n"
+    let req_m = parse_request(raw_multi)?
+    req_m.remote_addr = "10.0.0.1"
+    let r_m = app.dispatch(move req_m) { mut c, _ =>
+        let tags = c.query_array("tag")
+        assert tags.len() == 2u64
+        assert c.cookie("sid") == Option.Some("xyz")
+        assert c.client_ip() == "203.0.113.5"
+        let offered: Vec<str> = ["text/html", "application/json"]
+        assert c.negotiate(offered) == Option.Some("application/json")
+        c.set_cookie("a", "1", CookieOptions {
+            path: "/",
+            domain: "example.com",
+            max_age: Option.Some(3600i64),
+            http_only: true,
+            secure: true,
+            same_site: .Strict,
+        })
+        c.set_cookie("b", "2", CookieOptions.default())
+        c.string(200u16, "ok")
+    }
+    let scs = r_m.header_values("set-cookie")
+    assert scs.len() == 2u64
+    assert scs[0u64].contains("HttpOnly")
+    assert scs[0u64].contains("Secure")
+    assert scs[0u64].contains("SameSite=Strict")
+
+    // Form urlencoded
+    let form_req = "POST /form HTTP/1.1\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: 27\r\n\r\nname=Ada+L&role=dev&role=ml"
+    let r_f = app.handle_raw(form_req) { mut c, _ =>
+        assert c.post_form("name") == "Ada L"
+        assert c.post_form_array("role").len() == 2u64
+        c.string(200u16, "form_ok")
+    }
+    assert r_f.status == 200u16
+
+    // Multipart form-data with file upload
+    let mp_body = "--B123\r\nContent-Disposition: form-data; name=\"title\"\r\n\r\nhello\r\n--B123\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.txt\"\r\nContent-Type: text/plain\r\n\r\nfile-bytes\r\n--B123--\r\n"
+    let mp_ct = "multipart/form-data; boundary=B123"
+    let parts = parse_multipart(mp_ct, mp_body)?
+    assert parts.len() == 2u64
+    assert parts[0u64].name == "title"
+    assert parts[0u64].body == "hello"
+    assert parts[1u64].filename == "a.txt"
+    assert parts[1u64].body == "file-bytes"
+
+    // Validators
+    validate_required("name", "ada")?
+    validate_min_len("name", "ada", 2u64)?
+    validate_max_len("name", "ada", 10u64)?
+    validate_range_i64("age", 30i64, 0i64, 150i64)?
+    let roles: Vec<str> = ["admin", "user"]
+    validate_enum("role", "admin", roles)?
+    validate_email("email", "ada@example.com")?
+
+    let bad_email: Result<(), ValidationError> = try {
+        validate_email("email", "not-an-email")?
+        Result.Ok(())
+    } catch {
+        err => Result.Err(err),
+    }
+    assert bad_email is .Err(_)
+
+    // SSE framing
+    let r_sse = app.handle_raw("GET /events HTTP/1.1\r\n\r\n") { mut c, _ =>
+        c.sse_init()
+        c.sse_event("tick", "hello", "1")
+    }
+    assert r_sse.res_status_or_default() == 200u16
+    assert r_sse.chunked
+    let sse_body = r_sse.body.to_str()?
+    assert sse_body.contains("id: 1\n")
+    assert sse_body.contains("event: tick\n")
+    assert sse_body.contains("data: hello\n\n")
+}
+
+fn Response.res_status_or_default(r: Response) -> u16 {
+    r.status
+}
+
+test "basic_auth, rate_limit, gzip, security and recovery middleware" {
+    let app = new()
+    let auth = BasicAuthConfig.new("sepsis-realm")
+    auth.add_account("admin", "secret")
+    app.set_basic_auth(auth)
+    app.set_rate_limiter(RateLimiter.new(1u64, 1u64))
+    app.use_mw("security")
+    app.use_mw("basic_auth")
+    app.use_mw("rate_limit")
+    app.use_mw("gzip")
+    app.get("/secret", "secret")
+
+    // Missing auth -> 401
+    let r_unauth = app.handle_raw("GET /secret HTTP/1.1\r\n\r\n") { mut c, _ =>
+        c.string(200u16, "no")
+    }
+    assert r_unauth.status == 401u16
+    assert r_unauth.get_header("www-authenticate") is .Some(_)
+
+    // Valid Basic Auth ("admin:secret" -> YWRtaW46c2VjcmV0) + gzip
+    let big_text = "sepsis-gzip-payload-".repeat(20u64)
+    let r_ok = app.handle_raw("GET /secret HTTP/1.1\r\nAuthorization: Basic YWRtaW46c2VjcmV0\r\nAccept-Encoding: gzip\r\n\r\n") { mut c, _ =>
+        assert c.must_get("auth_user") == "admin"
+        c.string(200u16, big_text)
+    }
+    assert r_ok.status == 200u16
+    assert r_ok.get_header("content-encoding") == Option.Some("gzip")
+    assert r_ok.get_header("strict-transport-security") is .Some(_)
+    assert r_ok.get_header("content-security-policy") is .Some(_)
+    assert r_ok.get_header("referrer-policy") is .Some(_)
+
+    // Verify compressed bytes actually decompress back to original text!
+    let dec = std.compress.gzip.Decoder.new()
+    let out_bytes: Vec<u8> = []
+    let _ = dec.push_bounded(r_ok.body.view_of(), 65536u64, mut out_bytes)?
+    let _ = dec.finish_bounded(65536u64, mut out_bytes)?
+    assert std.text.from_utf8(out_bytes)? == big_text
+
+    // Second request hits rate limit (capacity 1) -> 429
+    let r_429 = app.handle_raw("GET /secret HTTP/1.1\r\nAuthorization: Basic YWRtaW46c2VjcmV0\r\n\r\n") { mut c, _ =>
+        c.string(200u16, "blocked")
+    }
+    assert r_429.status == 429u16
+    assert r_429.get_header("retry-after") == Option.Some("1")
+}
+
+test "static file serving with MIME, ETag 304, Range 206/416 and traversal block" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/static")?
+        std.sys.Fs.write("/static/hello.txt", std.bytes.of_str("0123456789abcdef"))?
+
+        let app = new()
+        app.get("/static/*filepath", "static")
+
+        let r1 = app.handle_raw("GET /static/hello.txt HTTP/1.1\r\n\r\n") { mut c, _ =>
+            serve_static_file(mut c, "/static", c.param("filepath"))
+        }
+        assert r1.status == 200u16
+        assert r1.get_header("content-type") == Option.Some("text/plain; charset=utf-8")
+        let etag = r1.get_header("etag") ?? ""
+        assert !etag.is_empty()
+
+        // If-None-Match -> 304
+        let r304 = app.handle_raw("GET /static/hello.txt HTTP/1.1\r\nIf-None-Match: $etag\r\n\r\n") { mut c, _ =>
+            serve_static_file(mut c, "/static", c.param("filepath"))
+        }
+        assert r304.status == 304u16
+
+        // Range -> 206 Partial Content
+        let r206 = app.handle_raw("GET /static/hello.txt HTTP/1.1\r\nRange: bytes=2-5\r\n\r\n") { mut c, _ =>
+            serve_static_file(mut c, "/static", c.param("filepath"))
+        }
+        assert r206.status == 206u16
+        assert r206.body.to_str()? == "2345"
+        assert r206.get_header("content-range") == Option.Some("bytes 2-5/16")
+
+        // Unsatisfiable Range -> 416
+        let r416 = app.handle_raw("GET /static/hello.txt HTTP/1.1\r\nRange: bytes=50-60\r\n\r\n") { mut c, _ =>
+            serve_static_file(mut c, "/static", c.param("filepath"))
+        }
+        assert r416.status == 416u16
+
+        // Path traversal -> 403
+        let r403 = app.handle_raw("GET /static/..%2Fetc%2Fpasswd HTTP/1.1\r\n\r\n") { mut c, _ =>
+            serve_static_file(mut c, "/static", c.param("filepath"))
+        }
+        assert r403.status == 403u16
+    }
+}
+
+test "live tcp keep-alive serves two requests on one connection" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let listener = listen_tcp(loopback_v4(0u16))?
+        defer {
+            let close_err = close_socket(move listener)
+            if close_err is .Some(_) {
+                // listener close error handled
+            }
+        }
+        let port = std.sys.Net.local_port(listener)?
+        let addr = loopback_v4(port)
+
+        let resp1 = ""
+        let resp2 = ""
+        scope {
+            let server_task = fork {
+                let app = new()
+                app.get("/one", "one")
+                app.get("/two", "two")
+                app.serve_once(listener) { mut c, h =>
+                    c.string(200u16, "resp:$h")
+                }?
+            }
+            let client_res: Result<(str, str), std.sys.IoError> = try {
+                let conn = std.sys.Net.connect(addr, .None)?
+                defer {
+                    let close_err = close_socket(move conn)
+                    if close_err is .Some(_) {
+                        // client close error handled
+                    }
+                }
+                let tx1 = std.bytes.Bytes.new()
+                tx1.push_str("GET /one HTTP/1.1\r\nConnection: keep-alive\r\n\r\n")
+                std.sys.Net.send(conn, tx1.view_of())?
+                let rx1 = std.bytes.Bytes.new()
+                let _ = std.sys.Net.recv_upto(conn, mut rx1, 4096u64)?
+                let s1 = try { rx1.to_str()? } catch { std.Malformed { .. } => "BAD" }
+
+                let tx2 = std.bytes.Bytes.new()
+                tx2.push_str("GET /two HTTP/1.1\r\nConnection: close\r\n\r\n")
+                std.sys.Net.send(conn, tx2.view_of())?
+                let rx2 = std.bytes.Bytes.new()
+                let _ = std.sys.Net.recv_upto(conn, mut rx2, 4096u64)?
+                let s2 = try { rx2.to_str()? } catch { std.Malformed { .. } => "BAD" }
+                Result.Ok((s1, s2))
+            } catch {
+                e => Result.Err(e),
+            }
+            let _ = std.tasks.Task.join(move server_task)
+            match client_res {
+                .Ok(pair) => {
+                    resp1 = pair.0
+                    resp2 = pair.1
+                }
+                .Err(e) => fail e,
+            }
+        }
+        assert resp1.contains("resp:one")
+        assert resp1.contains("connection: keep-alive")
+        assert resp2.contains("resp:two")
+        assert resp2.contains("connection: close")
+    }
+}

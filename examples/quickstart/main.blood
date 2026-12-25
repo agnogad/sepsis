@@ -1,0 +1,17 @@
+namespace sepsis_quickstart
+
+pub fn main() fails { std.sys.IoError } {
+    provide { std.sys.Host } {
+        let app = sepsis.default()
+        app.get("/ping", "ping")
+        app.get("/hello/:name", "hello")
+        let _ = std.sys.Stdio.eprintln("sepsis quickstart on http://127.0.0.1:8082")
+        app.run(sepsis.loopback_v4(8082u16)) { mut c, route =>
+            match route {
+                "ping" => c.ok_json("{\"message\":\"pong\"}"),
+                "hello" => c.ok_json("{\"hello\":\"${c.param("name")}\"}"),
+                _ => c.not_found("route not found"),
+            }
+        }?
+    }
+}

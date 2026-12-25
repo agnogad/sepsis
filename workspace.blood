@@ -1,0 +1,7 @@
+Workspace {
+    members: [
+        "."
+        "examples/demo"
+        "examples/quickstart"
+    ]
+}

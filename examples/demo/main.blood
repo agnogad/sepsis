@@ -1,0 +1,88 @@
+namespace sepsis_demo
+
+/// Build the full demo application (REST CRUD, nested groups, CORS, security, ops, static).
+pub fn demo_app() -> sepsis.Engine {
+    let app = sepsis.default()
+    app.redirect_trailing_slash = true
+    app.redirect_fixed_path = true
+    app.use_mw("security")
+
+    let auth = sepsis.BasicAuthConfig.new("sepsis-demo")
+    auth.add_account("admin", "secret")
+    app.set_basic_auth(auth)
+
+    app.get("/ping", "ping")
+    app.get("/static/*filepath", "static")
+
+    let api = sepsis.group("/api")
+    api.use_mw("cors")
+    let v1 = api.subgroup("/v1")
+    v1.get("/items", "list_items")
+    v1.get("/items/:id", "get_item")
+    v1.post("/items", "create_item")
+    v1.delete("/items/:id", "delete_item")
+    api.mount(v1)
+    app.mount(api)
+
+    let admin = sepsis.group("/admin")
+    admin.use_mw("basic_auth")
+    admin.get("/stats", "admin_stats")
+    app.mount(admin)
+
+    app
+}
+
+fn run_worker(addr: std.sys.SocketAddr) needs { std.sys.Net, std.sys.Fs } fails { std.sys.IoError } {
+    let app = demo_app()
+    let listener = sepsis.listen_tcp_opts(addr, true)?
+    defer {
+        let err = sepsis.close_socket(move listener)
+        if err is .Some(_) {
+            // listener closed on exit
+        }
+    }
+    loop (running: bool = true) {
+        if !running || app.shutdown_requested {
+            break
+        }
+        app.serve_once(listener) { mut c, handler =>
+            match handler {
+                "ping" => c.ok_json("{\"message\":\"pong\"}"),
+                "list_items" => c.ok_json("{\"items\":[{\"id\":1,\"name\":\"alpha\"}]}"),
+                "get_item" => c.ok_json("{\"id\":\"${c.param("id")}\"}"),
+                "create_item" => c.created_json("{\"created\":true}"),
+                "delete_item" => c.no_content(),
+                "admin_stats" => c.ok_json("{\"status\":\"ok\",\"user\":\"${c.must_get("auth_user")}\"}"),
+                "static" => sepsis.serve_static_file(mut c, "./public", c.param("filepath")),
+                _ => c.not_found("not found"),
+            }
+        }?
+        continue(!app.shutdown_requested)
+    }
+}
+
+pub fn main() {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let cfg = sepsis.ServerConfig.from_env()
+        let addr = sepsis.loopback_v4(cfg.port)
+        let _ = std.sys.Stdio.eprintln("sepsis demo (8 SO_REUSEPORT workers) listening on http://127.0.0.1:${cfg.port}")
+        scope(max_concurrency = 8u64) {
+            let w1 = fork { run_worker(addr)? }
+            let w2 = fork { run_worker(addr)? }
+            let w3 = fork { run_worker(addr)? }
+            let w4 = fork { run_worker(addr)? }
+            let w5 = fork { run_worker(addr)? }
+            let w6 = fork { run_worker(addr)? }
+            let w7 = fork { run_worker(addr)? }
+            let w8 = fork { run_worker(addr)? }
+            let _ = std.tasks.Task.join(move w1)
+            let _ = std.tasks.Task.join(move w2)
+            let _ = std.tasks.Task.join(move w3)
+            let _ = std.tasks.Task.join(move w4)
+            let _ = std.tasks.Task.join(move w5)
+            let _ = std.tasks.Task.join(move w6)
+            let _ = std.tasks.Task.join(move w7)
+            let _ = std.tasks.Task.join(move w8)
+        }
+    }
+}

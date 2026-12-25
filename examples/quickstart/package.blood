@@ -1,0 +1,8 @@
+Package {
+    name: "sepsis_quickstart"
+    version: "0.1.0"
+    entry: "sepsis_quickstart.main"
+    deps: [
+        Dep { name: "sepsis", source: .Path { path: "../.." } }
+    ]
+}

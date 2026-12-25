@@ -1,0 +1,10 @@
+.blood/
+sepsis-demo
+sepsis-quickstart
+*.exe
+*.dll
+*.pdb
+*.lib
+*.exp
+*.o
+*.obj

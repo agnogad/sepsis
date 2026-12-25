@@ -1,0 +1,29 @@
+namespace sepsis
+
+/// Current sepsis framework version.
+pub fn version() -> str {
+    "0.1.0"
+}
+
+/// Create a bare `Engine` with no middleware attached (like `gin.New()`).
+pub fn new() -> Engine {
+    Engine.new()
+}
+
+/// Create an `Engine` with `request_id` and `logger` middleware (like `gin.Default()`).
+pub fn default() -> Engine {
+    Engine.default()
+}
+
+/// Create a route group with a shared URL prefix (like `r.Group("/api/v1")`).
+pub fn group(prefix: str) -> Group {
+    Group.new(prefix)
+}
+
+/// Build an IPv4 loopback `SocketAddr` for the given port (`127.0.0.1:port`).
+pub fn loopback_v4(port: u16) -> std.sys.SocketAddr {
+    std.sys.SocketAddr.V4 {
+        ip: std.sys.Ipv4Addr { addr: 0x7f000001u32 },
+        port,
+    }
+}

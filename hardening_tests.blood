@@ -1,0 +1,484 @@
+namespace sepsis
+
+test "observability: healthz, readyz, prometheus metrics, openapi 3.1 and json logs" {
+    let app = default()
+    app.enable_ops("Sepsis API", "0.2.0")
+    app.set_json_logs(true)
+    app.get("/users/:id", "get_user")
+    app.post("/users", "create_user")
+    app.get("/files/*filepath", "serve_file")
+
+    let hz = app.handle_raw("GET /healthz HTTP/1.1\r\n\r\n") { mut c, _ => c.string(200u16, "no") }
+    assert hz.status == 200u16
+    assert hz.body.to_str()? == "{\"status\":\"ok\"}"
+
+    let rz = app.handle_raw("GET /readyz HTTP/1.1\r\n\r\n") { mut c, _ => c.string(200u16, "no") }
+    assert rz.status == 200u16
+
+    app.request_shutdown()
+    let rz_drain = app.handle_raw("GET /readyz HTTP/1.1\r\n\r\n") { mut c, _ => c.string(200u16, "no") }
+    assert rz_drain.status == 503u16
+    assert rz_drain.body.to_str()?.contains("draining")
+
+    let _ = app.handle_raw("GET /users/99 HTTP/1.1\r\n\r\n") { mut c, _ =>
+        c.json(200u16, "{\"id\":\"99\"}")
+    }
+    let _ = app.handle_raw("GET /missing HTTP/1.1\r\n\r\n") { mut c, _ =>
+        c.string(200u16, "no")
+    }
+    assert app.access_logs.len() == 2u64
+    assert app.access_logs[0u64].starts_with("{\"level\":\"info\"")
+    assert app.access_logs[0u64].contains("\"path\":\"/users/99\"")
+
+    let met = app.handle_raw("GET /metrics HTTP/1.1\r\n\r\n") { mut c, _ => c.string(200u16, "no") }
+    assert met.status == 200u16
+    let prom = met.body.to_str()?
+    assert prom.contains("sepsis_requests_total 5")
+    assert prom.contains("sepsis_requests_by_status_total{class=\"2xx\"} 3")
+    assert prom.contains("sepsis_requests_by_status_total{class=\"4xx\"} 1")
+    assert prom.contains("sepsis_requests_by_status_total{class=\"5xx\"} 1")
+
+    let oa = app.handle_raw("GET /openapi.json HTTP/1.1\r\n\r\n") { mut c, _ => c.string(200u16, "no") }
+    assert oa.status == 200u16
+    let schema = oa.body.to_str()?
+    assert schema.contains("\"openapi\":\"3.1.0\"")
+    assert schema.contains("\"/users/{id}\"")
+    assert schema.contains("\"operationId\":\"get_user\"")
+    assert schema.contains("\"/files/{filepath}\"")
+}
+
+test "per-ip keyed rate limiter isolates clients and evicts expired/max entries" {
+    let krl = KeyedRateLimiter.new(2u64, 1u64, 500u64, 2u64)
+
+    // Client A exhausts its 2 tokens -> 3rd gets denied
+    assert krl.allow_key("10.0.0.1", 100u64)
+    assert krl.allow_key("10.0.0.1", 100u64)
+    assert !krl.allow_key("10.0.0.1", 100u64)
+
+    // Client B still gets allowed independently!
+    assert krl.allow_key("10.0.0.2", 150u64)
+    assert krl.buckets.len() == 2u64
+
+    // Client C triggers max_entries eviction (drops oldest: 10.0.0.1)
+    assert krl.allow_key("10.0.0.3", 200u64)
+    assert krl.buckets.len() == 2u64
+    assert !krl.buckets.contains("10.0.0.1")
+
+    // TTL expiration evicts idle buckets
+    let evicted = krl.evict_expired(1000u64)
+    assert evicted == 2u64
+    assert krl.buckets.len() == 0u64
+
+    // Middleware integration: A gets 429 while B gets 200
+    let app = new()
+    let proxies: Vec<str> = ["127.0.0.1"]
+    app.set_trusted_proxies(proxies)
+    app.set_keyed_rate_limiter(KeyedRateLimiter.new(1u64, 1u64, 60000u64, 16u64))
+    app.use_mw("keyed_rate_limit")
+    app.get("/data", "data")
+
+    let req_a1 = parse_request("GET /data HTTP/1.1\r\nX-Forwarded-For: 198.51.100.1\r\n\r\n")?
+    req_a1.remote_addr = "127.0.0.1"
+    assert app.dispatch(move req_a1) { mut c, _ => c.string(200u16, "ok") }.status == 200u16
+
+    let req_a2 = parse_request("GET /data HTTP/1.1\r\nX-Forwarded-For: 198.51.100.1\r\n\r\n")?
+    req_a2.remote_addr = "127.0.0.1"
+    assert app.dispatch(move req_a2) { mut c, _ => c.string(200u16, "ok") }.status == 429u16
+
+    let req_b = parse_request("GET /data HTTP/1.1\r\nX-Forwarded-For: 198.51.100.2\r\n\r\n")?
+    req_b.remote_addr = "127.0.0.1"
+    assert app.dispatch(move req_b) { mut c, _ => c.string(200u16, "ok") }.status == 200u16
+}
+
+test "api_key and bearer token middleware" {
+    let app = new()
+    let cfg = ApiKeyConfig.new("x-api-key")
+    cfg.add_key("sk-live-123")
+    app.set_api_key(cfg)
+    app.use_mw("api_key")
+    app.get("/me", "me")
+
+    let r_miss = app.handle_raw("GET /me HTTP/1.1\r\n\r\n") { mut c, _ => c.string(200u16, "no") }
+    assert r_miss.status == 401u16
+
+    let r_key = app.handle_raw("GET /me HTTP/1.1\r\nX-API-Key: sk-live-123\r\n\r\n") { mut c, _ =>
+        c.string(200u16, c.must_get("auth_type"))
+    }
+    assert r_key.status == 200u16
+    assert r_key.body.to_str()? == "api_key"
+
+    let r_bearer = app.handle_raw("GET /me HTTP/1.1\r\nAuthorization: Bearer sk-live-123\r\n\r\n") { mut c, _ =>
+        c.string(200u16, c.must_get("auth_type"))
+    }
+    assert r_bearer.status == 200u16
+    assert r_bearer.body.to_str()? == "bearer"
+}
+
+test "router 120-route lookup and unicode/encoding/dot-segment edge cases" {
+    let r = Router.new()
+    for i in 0u64..120u64 {
+        r.add(.Get, "/svc/v1/resource-$i/:id", "h_$i", [])
+    }
+    r.add(.Get, "/kafe/çay", "turkish_tea", [])
+
+    let m1 = r.find(.Get, "/svc/v1/resource-119/42")
+    assert m1 is .Found { handler: "h_119", .. }
+
+    let m2 = r.find(.Get, "//svc//v1/resource-5/7/")
+    assert m2 is .Found { handler: "h_5", .. }
+
+    let m3 = r.find(.Get, "/kafe/çay")
+    assert m3 is .Found { handler: "turkish_tea", .. }
+
+    // Path cleaning and traversal edge cases
+    assert clean_path("/a/b/../c/./d") == "/a/c/d"
+    assert clean_path("/../../../../etc/passwd") == "/etc/passwd"
+    assert !is_safe_path("/static/%2e%2e/secret")
+    assert !is_safe_path("/static/%00file.txt")
+    assert !is_safe_path("/static/..\\win.ini")
+}
+
+test "security hardening: chunk overflow, negative CL, smuggling, partial request" {
+    let app = new()
+    app.post("/x", "x")
+
+    // Chunked size overflow
+    let ovf: Result<str, ParseError> = try {
+        Result.Ok(decode_chunked("ffffffffffffffffffff\r\nx\r\n0\r\n\r\n", 1024u64)?)
+    } catch {
+        err => Result.Err(err),
+    }
+    assert ovf is .Err(.InvalidChunked)
+
+    // Negative Content-Length
+    let neg = app.handle_raw("POST /x HTTP/1.1\r\nContent-Length: -5\r\n\r\n") { mut c, _ =>
+        c.string(200u16, "no")
+    }
+    assert neg.status == 400u16
+
+    // Incomplete Content-Length body
+    let partial = app.handle_raw("POST /x HTTP/1.1\r\nContent-Length: 50\r\n\r\nshort") { mut c, _ =>
+        c.string(200u16, "no")
+    }
+    assert partial.status == 400u16
+
+    // Unsupported HTTP version
+    let bad_ver = app.handle_raw("GET /x HTTP/9.9\r\n\r\n") { mut c, _ =>
+        c.string(200u16, "no")
+    }
+    assert bad_ver.status == 400u16
+}
+
+test "live tcp streaming SSE flushes 3 events incrementally" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let listener = listen_tcp(loopback_v4(0u16))?
+        defer {
+            let err = close_socket(move listener)
+            if err is .Some(_) {
+                // listener close error handled
+            }
+        }
+        let port = std.sys.Net.local_port(listener)?
+        let addr = loopback_v4(port)
+
+        let received = ""
+        scope {
+            let server_task = fork {
+                let conn = std.sys.Net.accept(listener)?
+                let req_res: Result<str, std.sys.IoError> = try {
+                    Result.Ok(read_http_request(conn, HttpLimits.default())?)
+                } catch {
+                    err => Result.Err(err),
+                }
+                if req_res is .Err(e) {
+                    let _ = close_socket(move conn)
+                    fail e
+                }
+                let sse = SseWriter.begin(move conn, false)?
+                errdefer {
+                    let close_err = SseWriter.close(move sse)
+                    if close_err is .Some(_) {
+                        // error already propagating
+                    }
+                }
+                sse.send_event("tick", "event-1", "1")?
+                std.sys.Clock.sleep(std.time.millis(10i64))
+                sse.send_event("tick", "event-2", "2")?
+                std.sys.Clock.sleep(std.time.millis(10i64))
+                sse.send_event("tick", "event-3", "3")?
+                sse.finish()?
+                let _ = SseWriter.close(move sse)
+            }
+            let client_res: Result<str, std.sys.IoError> = try {
+                Result.Ok(send_raw(addr, "GET /events HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")?)
+            } catch {
+                e => Result.Err(e),
+            }
+            let _ = std.tasks.Task.join(move server_task)
+            match client_res {
+                .Ok(s) => received = s,
+                .Err(e) => fail e,
+            }
+        }
+        assert received.contains("content-type: text/event-stream")
+        assert received.contains("transfer-encoding: chunked")
+        assert received.contains("data: event-1\n\n")
+        assert received.contains("data: event-2\n\n")
+        assert received.contains("data: event-3\n\n")
+        assert received.ends_with("0\r\n\r\n")
+    }
+}
+
+fn handle_worker_conn(
+    move conn: std.os.Fd,
+    active: std.sync.Atomic<u64>,
+) needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let _ = active.fetch_add(1u64, .SeqCst)
+    defer {
+        let _ = active.fetch_sub(1u64, .SeqCst)
+        let close_err = close_socket(move conn)
+        if close_err is .Some(_) {
+            // worker close error handled
+        }
+    }
+    let raw = read_http_request(conn, HttpLimits.default())?
+    if raw.contains("/slow") {
+        std.sys.Clock.sleep(std.time.millis(80i64))
+    }
+    let app = new()
+    app.get("/fast", "fast")
+    app.get("/slow", "slow")
+    let res = app.handle_raw(raw) { mut c, h =>
+        c.string(200u16, "ok:$h")
+    }
+    let wire = res.to_bytes_opts(.Get, false)
+    std.sys.Net.send(conn, wire.view_of())?
+}
+
+fn worker_loop(
+    queue: std.sync.Channel<std.os.Fd>,
+    active: std.sync.Atomic<u64>,
+) needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    loop {
+        let conn_res: Result<std.os.Fd, std.sync.ChannelClosed> = try {
+            Result.Ok(queue.recv()?)
+        } catch {
+            err => Result.Err(err),
+        }
+        match conn_res {
+            .Ok(fd) => handle_worker_conn(move fd, active)?,
+            .Err(_) => break,
+        }
+    }
+}
+
+test "live tcp concurrency: 1 slow client open while 10 concurrent clients get 200 OK" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let listener = listen_tcp(loopback_v4(0u16))?
+        defer {
+            let err = close_socket(move listener)
+            if err is .Some(_) {
+                // listener close error handled
+            }
+        }
+        let port = std.sys.Net.local_port(listener)?
+        let addr = loopback_v4(port)
+        let active = std.sync.Atomic.new(0u64)
+        let ok_count = std.sync.Atomic.new(0u64)
+        let queue = std.sync.Channel.new<std.os.Fd>(32u64)
+
+        scope(max_concurrency = 24u64) {
+            let accept_task = fork {
+                for _ in 0u64..11u64 {
+                    let conn = std.sys.Net.accept(listener)?
+                    match queue.try_send(move conn) {
+                        .Ok(()) => {}
+                        .Err(.Full { item }) => {
+                            let _ = close_socket(move item)
+                        }
+                        .Err(.Closed { item }) => {
+                            let _ = close_socket(move item)
+                        }
+                    }
+                }
+                std.sync.Channel.close(queue)
+            }
+
+            let w1 = fork { worker_loop(queue, active)? }
+            let w2 = fork { worker_loop(queue, active)? }
+            let w3 = fork { worker_loop(queue, active)? }
+            let w4 = fork { worker_loop(queue, active)? }
+
+            let slow_client = fork {
+                let _ = send_raw(addr, "GET /slow HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")?
+            }
+
+            let c_ids: Vec<u64> = [0u64, 1u64, 2u64, 3u64, 4u64, 5u64, 6u64, 7u64, 8u64, 9u64]
+            std.tasks.par_for(c_ids) { _ =>
+                let r_res: Result<str, std.sys.IoError> = try {
+                    Result.Ok(send_raw(addr, "GET /fast HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")?)
+                } catch {
+                    err => Result.Err(err),
+                }
+                if r_res is .Ok(r) {
+                    if r.contains("HTTP/1.1 200 OK") && r.contains("ok:fast") {
+                        let _ = ok_count.fetch_add(1u64, .SeqCst)
+                    }
+                }
+            }
+
+            let _ = std.tasks.Task.join(move slow_client)
+            let _ = std.tasks.Task.join(move accept_task)
+            let _ = std.tasks.Task.join(move w1)
+            let _ = std.tasks.Task.join(move w2)
+            let _ = std.tasks.Task.join(move w3)
+            let _ = std.tasks.Task.join(move w4)
+        }
+
+        let _ = std.sync.Channel.close_drain(move queue) { move fd =>
+            let _ = close_socket(move fd)
+        }
+
+        assert ok_count.load(.Acquire) == 10u64
+        assert wait_for_drain(active, 1000u64)
+    }
+}
+
+test "dx shortcuts, ServerConfig.from_env, and backpressure 503" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let cfg = ServerConfig.from_env()
+        assert cfg.port >= 1u16 && cfg.port <= 65535u16
+        assert cfg.workers >= 1u64
+
+        let app = default()
+        app.get("/users/:id", "user")
+        app.get("/err/:kind", "err")
+
+        let r1 = app.handle_raw("GET /users/42?page=3&active=true HTTP/1.1\r\nX-Custom: hi\r\n\r\n") { mut c, _ =>
+            let id = c.param_i64("id") ?? -1i64
+            let page = c.query_i64("page") ?? 0i64
+            let active = c.query_bool("active", false)
+            let custom = c.header_or("x-custom", "none")
+            assert id == 42i64
+            assert page == 3i64
+            assert active
+            assert custom == "hi"
+            c.ok_json("{\"id\":$id,\"page\":$page}")
+        }
+        assert r1.status == 200u16
+        assert r1.body.to_str()? == "{\"id\":42,\"page\":3}"
+
+        let r400 = app.handle_raw("GET /err/400 HTTP/1.1\r\n\r\n") { mut c, _ => c.bad_request("bad") }
+        assert r400.status == 400u16
+        let r401 = app.handle_raw("GET /err/401 HTTP/1.1\r\n\r\n") { mut c, _ => c.unauthorized("unauth") }
+        assert r401.status == 401u16
+        let r403 = app.handle_raw("GET /err/403 HTTP/1.1\r\n\r\n") { mut c, _ => c.forbidden("no") }
+        assert r403.status == 403u16
+        let r404 = app.handle_raw("GET /err/404 HTTP/1.1\r\n\r\n") { mut c, _ => c.not_found("missing") }
+        assert r404.status == 404u16
+        let r500 = app.handle_raw("GET /err/500 HTTP/1.1\r\n\r\n") { mut c, _ => c.internal_error("boom") }
+        assert r500.status == 500u16
+
+        // Live TCP backpressure 503 + Retry-After test
+        let listener = listen_tcp(loopback_v4(0u16))?
+        defer {
+            let err = close_socket(move listener)
+            if err is .Some(_) {
+                // listener close error handled
+            }
+        }
+        let port = std.sys.Net.local_port(listener)?
+        let addr = loopback_v4(port)
+        let resp = ""
+        scope {
+            let srv = fork {
+                let conn = std.sys.Net.accept(listener)?
+                let _ = send_overload_503(move conn)
+            }
+            let cli_res: Result<str, std.sys.IoError> = try {
+                Result.Ok(send_raw(addr, "GET /ping HTTP/1.1\r\n\r\n")?)
+            } catch {
+                e => Result.Err(e),
+            }
+            let _ = std.tasks.Task.join(move srv)
+            match cli_res {
+                .Ok(s) => resp = s,
+                .Err(e) => fail e,
+            }
+        }
+        assert resp.contains("503 Service Unavailable")
+        assert resp.contains("retry-after: 1")
+    }
+}
+
+test "live tcp concurrent chaos: valid + malformed + smuggling + 404 mixed" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let listener = listen_tcp(loopback_v4(0u16))?
+        defer {
+            let err = close_socket(move listener)
+            if err is .Some(_) {
+                // listener close error handled
+            }
+        }
+        let port = std.sys.Net.local_port(listener)?
+        let addr = loopback_v4(port)
+        let valid_ok = std.sync.Atomic.new(0u64)
+        let bad_ok = std.sync.Atomic.new(0u64)
+        let queue = std.sync.Channel.new<std.os.Fd>(32u64)
+
+        scope(max_concurrency = 16u64) {
+            let accept_task = fork {
+                for _ in 0u64..8u64 {
+                    let conn = std.sys.Net.accept(listener)?
+                    match queue.try_send(move conn) {
+                        .Ok(()) => {}
+                        .Err(.Full { item }) => { let _ = send_overload_503(move item) }
+                        .Err(.Closed { item }) => { let _ = close_socket(move item) }
+                    }
+                }
+                std.sync.Channel.close(queue)
+            }
+            let active = std.sync.Atomic.new(0u64)
+            let w1 = fork { worker_loop(queue, active)? }
+            let w2 = fork { worker_loop(queue, active)? }
+
+            let ids: Vec<u64> = [0u64, 1u64, 2u64, 3u64, 4u64, 5u64, 6u64, 7u64]
+            std.tasks.par_for(ids) { i =>
+                let payload = if i % 4u64 == 0u64 {
+                    "GET /fast HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"
+                } else if i % 4u64 == 1u64 {
+                    "POST /fast HTTP/1.1\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\nhello"
+                } else if i % 4u64 == 2u64 {
+                    "GARBAGE_NOT_HTTP"
+                } else {
+                    "GET /missing HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"
+                }
+                let r_res: Result<str, std.sys.IoError> = try {
+                    Result.Ok(send_raw(addr, payload)?)
+                } catch {
+                    err => Result.Err(err),
+                }
+                if r_res is .Ok(r) {
+                    if i % 4u64 == 0u64 && r.contains("200 OK") {
+                        let _ = valid_ok.fetch_add(1u64, .SeqCst)
+                    } else if (i % 4u64 == 1u64 || i % 4u64 == 2u64) && r.contains("400 Bad Request") {
+                        let _ = bad_ok.fetch_add(1u64, .SeqCst)
+                    } else if i % 4u64 == 3u64 && r.contains("404 Not Found") {
+                        let _ = bad_ok.fetch_add(1u64, .SeqCst)
+                    }
+                }
+            }
+
+            let _ = std.tasks.Task.join(move accept_task)
+            let _ = std.tasks.Task.join(move w1)
+            let _ = std.tasks.Task.join(move w2)
+        }
+
+        let _ = std.sync.Channel.close_drain(move queue) { move fd =>
+            let _ = close_socket(move fd)
+        }
+
+        assert valid_ok.load(.Acquire) == 2u64
+        assert bad_ok.load(.Acquire) == 6u64
+    }
+}

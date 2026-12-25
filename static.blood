@@ -1,0 +1,219 @@
+namespace sepsis
+
+/// Detect a standard MIME type from a file path extension.
+pub fn mime_type_for_path(path: str) -> str {
+    let lp = to_lower_ascii(path)
+    if lp.ends_with(".html") || lp.ends_with(".htm") {
+        return "text/html; charset=utf-8"
+    }
+    if lp.ends_with(".css") {
+        return "text/css; charset=utf-8"
+    }
+    if lp.ends_with(".js") || lp.ends_with(".mjs") {
+        return "application/javascript; charset=utf-8"
+    }
+    if lp.ends_with(".json") {
+        return "application/json; charset=utf-8"
+    }
+    if lp.ends_with(".xml") {
+        return "application/xml; charset=utf-8"
+    }
+    if lp.ends_with(".txt") || lp.ends_with(".md") || lp.ends_with(".log") {
+        return "text/plain; charset=utf-8"
+    }
+    if lp.ends_with(".svg") {
+        return "image/svg+xml"
+    }
+    if lp.ends_with(".png") {
+        return "image/png"
+    }
+    if lp.ends_with(".jpg") || lp.ends_with(".jpeg") {
+        return "image/jpeg"
+    }
+    if lp.ends_with(".gif") {
+        return "image/gif"
+    }
+    if lp.ends_with(".webp") {
+        return "image/webp"
+    }
+    if lp.ends_with(".ico") {
+        return "image/x-icon"
+    }
+    if lp.ends_with(".wasm") {
+        return "application/wasm"
+    }
+    if lp.ends_with(".pdf") {
+        return "application/pdf"
+    }
+    if lp.ends_with(".woff2") {
+        return "font/woff2"
+    }
+    if lp.ends_with(".woff") {
+        return "font/woff"
+    }
+    "application/octet-stream"
+}
+
+/// Compute a deterministic weak/strong ETag from content bytes using FNV-1a 64-bit.
+@overflow(wrap)
+pub fn compute_etag(data: [u8]) -> str {
+    let hash = 0xcbf29ce484222325u64
+    for i in 0u64..data.len() {
+        hash = hash ^ data[i].to_u64()
+        hash = hash * 0x100000001b3u64
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str("\"")
+    out.push_u64(data.len())
+    out.push_str("-")
+    out.push_u64(hash)
+    out.push_str("\"")
+    try {
+        out.to_str()?
+    } catch {
+        std.Malformed { .. } => "\"0-0\"",
+    }
+}
+
+/// Parsed byte range (`bytes=start-end`).
+@derive(Copy, Eq, Show)
+pub struct ByteRange {
+    pub start: u64,
+    pub end: u64,
+}
+
+/// Parse an HTTP `Range: bytes=start-end` header against a file of `total_len` bytes.
+/// Returns `Ok(.Some(range))` for a valid single range, `Ok(.None)` if no Range header,
+/// or `Err(())` for an unsatisfiable / malformed range (`416 Range Not Satisfiable`).
+pub fn parse_byte_range(range_hdr: str, total_len: u64) -> Result<Option<ByteRange>, str> {
+    let trimmed = range_hdr.trim()
+    if trimmed.is_empty() {
+        return Result.Ok(Option.None)
+    }
+    let lt = to_lower_ascii(trimmed)
+    if !lt.starts_with("bytes=") {
+        return Result.Err("unsupported range unit")
+    }
+    if total_len == 0u64 {
+        return Result.Err("empty resource")
+    }
+    let spec = lt[6u64..lt.len()].trim()
+    let dash: Option<u64> = try {
+        Option.Some(spec.find("-")?)
+    } catch {
+        NotFound { .. } => Option.None,
+    }
+    let dash_idx = match dash {
+        .Some(i) => i,
+        .None => return Result.Err("missing dash in range"),
+    }
+    let start_str = spec[0u64..dash_idx].trim()
+    let end_str = spec[(dash_idx + 1u64)..spec.len()].trim()
+
+    if start_str.is_empty() && end_str.is_empty() {
+        return Result.Err("empty range bounds")
+    }
+
+    if start_str.is_empty() {
+        // Suffix range: bytes=-500
+        let suffix = try {
+            std.num.parse_u64(end_str)?
+        } catch {
+            std.Malformed { .. } => return Result.Err("invalid suffix"),
+            std.Overflow { .. } => return Result.Err("overflow suffix"),
+        }
+        if suffix == 0u64 {
+            return Result.Err("zero suffix")
+        }
+        let start = if suffix >= total_len { 0u64 } else { total_len - suffix }
+        return Result.Ok(Option.Some(ByteRange { start, end: total_len - 1u64 }))
+    }
+
+    let start = try {
+        std.num.parse_u64(start_str)?
+    } catch {
+        std.Malformed { .. } => return Result.Err("invalid start"),
+        std.Overflow { .. } => return Result.Err("overflow start"),
+    }
+    if start >= total_len {
+        return Result.Err("start out of bounds")
+    }
+
+    let end = if end_str.is_empty() {
+        total_len - 1u64
+    } else {
+        let parsed_end = try {
+            std.num.parse_u64(end_str)?
+        } catch {
+            std.Malformed { .. } => return Result.Err("invalid end"),
+            std.Overflow { .. } => return Result.Err("overflow end"),
+        }
+        if parsed_end < start {
+            return Result.Err("end before start")
+        }
+        if parsed_end >= total_len { total_len - 1u64 } else { parsed_end }
+    }
+    Result.Ok(Option.Some(ByteRange { start, end }))
+}
+
+/// Serve a static file from `root_dir` given a relative URL path.
+/// Enforces path traversal protection, sets MIME type, `ETag`, handles `If-None-Match` (304)
+/// and `Range` (`206 Partial Content` / `416 Range Not Satisfiable`).
+pub fn serve_static_file(mut c: Context, root_dir: str, rel_path: str) needs { std.sys.Fs } {
+    if !is_safe_path(rel_path) {
+        c.abort_with_status_json(403u16, "{\"error\":\"forbidden\"}")
+        return
+    }
+    let normalized = clean_path(rel_path)
+    let trimmed = if normalized.starts_with("/") {
+        normalized[1u64..normalized.len()].clone()
+    } else {
+        normalized
+    }
+    let leaf = if trimmed.is_empty() { "index.html" } else { trimmed }
+    let full_path = std.path.join(root_dir, leaf)
+
+    let data_res: Result<Vec<u8>, std.sys.IoError> = try {
+        Result.Ok(std.sys.Fs.read(full_path)?)
+    } catch {
+        err => Result.Err(err),
+    }
+    let content = match data_res {
+        .Ok(bytes) => bytes,
+        .Err(_) => {
+            c.json(404u16, "{\"error\":\"file not found\"}")
+            return
+        }
+    }
+
+    let total_len = content.len()
+    let mime = mime_type_for_path(full_path)
+    let etag = compute_etag(content.view_of())
+
+    c.set_header("etag", etag)
+    c.set_header("accept-ranges", "bytes")
+
+    let inm = c.header("if-none-match")
+    if !inm.is_empty() && (inm.trim() == etag || inm.trim() == "*") {
+        c.status(304u16)
+        c.res.body.clear()
+        return
+    }
+
+    let range_hdr = c.header("range")
+    match parse_byte_range(range_hdr, total_len) {
+        .Ok(.Some(rg)) => {
+            let slice_len = (rg.end - rg.start) + 1u64
+            c.set_header("content-range", "bytes ${rg.start}-${rg.end}/${total_len}")
+            c.set_header("content-length", "${slice_len}")
+            c.data_bytes(206u16, mime, content.view_of()[rg.start..(rg.end + 1u64)])
+        }
+        .Ok(.None) => {
+            c.data_bytes(200u16, mime, content.view_of())
+        }
+        .Err(_) => {
+            c.set_header("content-range", "bytes */${total_len}")
+            c.json(416u16, "{\"error\":\"range not satisfiable\"}")
+        }
+    }
+}

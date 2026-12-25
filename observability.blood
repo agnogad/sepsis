@@ -1,0 +1,235 @@
+namespace sepsis
+
+/// In-memory HTTP metrics collector with Prometheus text exposition format.
+@derive(Copy)
+pub struct Metrics {
+    pub total_requests: u64,
+    pub status_2xx: u64,
+    pub status_3xx: u64,
+    pub status_4xx: u64,
+    pub status_5xx: u64,
+    pub total_latency_us: u64,
+    pub total_bytes_sent: u64,
+    pub active_connections: u64,
+}
+
+pub fn Metrics.new() -> Metrics {
+    Metrics {
+        total_requests: 0u64,
+        status_2xx: 0u64,
+        status_3xx: 0u64,
+        status_4xx: 0u64,
+        status_5xx: 0u64,
+        total_latency_us: 0u64,
+        total_bytes_sent: 0u64,
+        active_connections: 0u64,
+    }
+}
+
+/// Record one completed HTTP request into the metrics counters.
+pub fn Metrics.record(mut m: Metrics, status: u16, latency_us: u64, bytes_sent: u64) {
+    m.total_requests = m.total_requests + 1u64
+    if status >= 200u16 && status < 300u16 {
+        m.status_2xx = m.status_2xx + 1u64
+    } else if status >= 300u16 && status < 400u16 {
+        m.status_3xx = m.status_3xx + 1u64
+    } else if status >= 400u16 && status < 500u16 {
+        m.status_4xx = m.status_4xx + 1u64
+    } else if status >= 500u16 {
+        m.status_5xx = m.status_5xx + 1u64
+    }
+    m.total_latency_us = m.total_latency_us + latency_us
+    m.total_bytes_sent = m.total_bytes_sent + bytes_sent
+}
+
+/// Render metrics in standard Prometheus text exposition format (`text/plain; version=0.0.4`).
+pub fn Metrics.to_prometheus(m: Metrics) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("# HELP sepsis_requests_total Total number of HTTP requests processed.\n")
+    out.push_str("# TYPE sepsis_requests_total counter\n")
+    out.push_str("sepsis_requests_total ")
+    out.push_u64(m.total_requests)
+    out.push_str("\n")
+    out.push_str("# HELP sepsis_requests_by_status_total HTTP requests grouped by status class.\n")
+    out.push_str("# TYPE sepsis_requests_by_status_total counter\n")
+    out.push_str("sepsis_requests_by_status_total{class=\"2xx\"} ")
+    out.push_u64(m.status_2xx)
+    out.push_str("\n")
+    out.push_str("sepsis_requests_by_status_total{class=\"3xx\"} ")
+    out.push_u64(m.status_3xx)
+    out.push_str("\n")
+    out.push_str("sepsis_requests_by_status_total{class=\"4xx\"} ")
+    out.push_u64(m.status_4xx)
+    out.push_str("\n")
+    out.push_str("sepsis_requests_by_status_total{class=\"5xx\"} ")
+    out.push_u64(m.status_5xx)
+    out.push_str("\n")
+    out.push_str("# HELP sepsis_request_duration_microseconds_sum Cumulative request latency in microseconds.\n")
+    out.push_str("# TYPE sepsis_request_duration_microseconds_sum counter\n")
+    out.push_str("sepsis_request_duration_microseconds_sum ")
+    out.push_u64(m.total_latency_us)
+    out.push_str("\n")
+    out.push_str("# HELP sepsis_response_bytes_total Total response payload bytes sent.\n")
+    out.push_str("# TYPE sepsis_response_bytes_total counter\n")
+    out.push_str("sepsis_response_bytes_total ")
+    out.push_u64(m.total_bytes_sent)
+    out.push_str("\n")
+    out.push_str("# HELP sepsis_active_connections Currently active TCP connections.\n")
+    out.push_str("# TYPE sepsis_active_connections gauge\n")
+    out.push_str("sepsis_active_connections ")
+    out.push_u64(m.active_connections)
+    out.push_str("\n")
+    try {
+        out.to_str()?
+    } catch {
+        std.Malformed { .. } => "sepsis_requests_total 0\n",
+    }
+}
+
+/// Escape a string minimally for safe JSON embedding.
+fn json_escape(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b == 34u8 {
+            out.push_str("\\\"")
+        } else if b == 92u8 {
+            out.push_str("\\\\")
+        } else if b == 10u8 {
+            out.push_str("\\n")
+        } else if b == 13u8 {
+            out.push_str("\\r")
+        } else if b == 9u8 {
+            out.push_str("\\t")
+        } else {
+            out.push_byte(b)
+        }
+    }
+    try {
+        out.to_str()?
+    } catch {
+        std.Malformed { .. } => s.clone(),
+    }
+}
+
+/// Format a structured JSON access log line for production log aggregators.
+pub fn format_json_log_line(
+    method: Method,
+    path: str,
+    status: u16,
+    body_bytes: u64,
+    latency_us: u64,
+    client_ip: str,
+    request_id: str,
+) -> str {
+    let epath = json_escape(path)
+    let eip = json_escape(client_ip)
+    let erid = json_escape(request_id)
+    "{\"level\":\"info\",\"framework\":\"sepsis\",\"method\":\"${method.as_str()}\",\"path\":\"$epath\",\"status\":$status,\"bytes\":$body_bytes,\"latency_us\":$latency_us,\"client_ip\":\"$eip\",\"request_id\":\"$erid\"}"
+}
+
+/// Convert a sepsis route pattern (`/users/:id/files/*path`) into OpenAPI path syntax (`/users/{id}/files/{path}`).
+fn pattern_to_openapi_path(pattern: str) -> str {
+    let segs = split_path(pattern)
+    if segs.len() == 0u64 {
+        return "/"
+    }
+    let out = std.bytes.Bytes.new()
+    for s in segs {
+        out.push_str("/")
+        if s.starts_with(":") || s.starts_with("*") {
+            out.push_str("{")
+            out.push_str(s[1u64..s.len()].clone())
+            out.push_str("}")
+        } else {
+            out.push_str(s)
+        }
+    }
+    try {
+        out.to_str()?
+    } catch {
+        std.Malformed { .. } => pattern.clone(),
+    }
+}
+
+/// Extract `:param` and `*wildcard` parameter names from a route pattern.
+fn route_param_names(pattern: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let segs = split_path(pattern)
+    for s in segs {
+        if (s.starts_with(":") || s.starts_with("*")) && s.len() > 1u64 {
+            out.push(s[1u64..s.len()].clone())
+        }
+    }
+    out
+}
+
+/// Automatically generate an OpenAPI 3.1.0 JSON schema directly from the live `Router`.
+pub fn generate_openapi_json(title: str, version: str, router: Router) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"openapi\":\"3.1.0\",\"info\":{\"title\":\"")
+    out.push_str(json_escape(title))
+    out.push_str("\",\"version\":\"")
+    out.push_str(json_escape(version))
+    out.push_str("\"},\"paths\":{")
+
+    // Group routes by OpenAPI path so multiple methods share one path object.
+    let seen_paths: Vec<str> = []
+    for i in 0u64..router.routes.len() {
+        let oa_path = pattern_to_openapi_path(router.routes[i].pattern)
+        if !seen_paths.contains(oa_path) {
+            seen_paths.push(move oa_path)
+        }
+    }
+
+    for pi in 0u64..seen_paths.len() {
+        if pi > 0u64 {
+            out.push_str(",")
+        }
+        let oa_path = seen_paths[pi]
+        out.push_str("\"")
+        out.push_str(json_escape(oa_path))
+        out.push_str("\":{")
+        let first_op = true
+        for ri in 0u64..router.routes.len() {
+            let rt = router.routes[ri]
+            if pattern_to_openapi_path(rt.pattern) == oa_path {
+                if !first_op {
+                    out.push_str(",")
+                }
+                first_op = false
+                let verb = if rt.method == .Any {
+                    "get"
+                } else {
+                    to_lower_ascii(rt.method.as_str())
+                }
+                out.push_str("\"")
+                out.push_str(verb)
+                out.push_str("\":{\"operationId\":\"")
+                out.push_str(json_escape(rt.handler))
+                out.push_str("\"")
+                let params = route_param_names(rt.pattern)
+                if params.len() > 0u64 {
+                    out.push_str(",\"parameters\":[")
+                    for ki in 0u64..params.len() {
+                        if ki > 0u64 {
+                            out.push_str(",")
+                        }
+                        out.push_str("{\"name\":\"")
+                        out.push_str(json_escape(params[ki]))
+                        out.push_str("\",\"in\":\"path\",\"required\":true,\"schema\":{\"type\":\"string\"}}")
+                    }
+                    out.push_str("]")
+                }
+                out.push_str(",\"responses\":{\"200\":{\"description\":\"OK\"}}}")
+            }
+        }
+        out.push_str("}")
+    }
+    out.push_str("}}")
+    try {
+        out.to_str()?
+    } catch {
+        std.Malformed { .. } => "{\"openapi\":\"3.1.0\",\"info\":{\"title\":\"sepsis\",\"version\":\"0.1.0\"},\"paths\":{}}",
+    }
+}
